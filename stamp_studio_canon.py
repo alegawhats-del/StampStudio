@@ -608,7 +608,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.22.19"
+APP_VERSION = "6.22.20"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon
 APP_TITLE = "Stamp Studio" + (" Canon" if EDITION == "canon" else "")
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
@@ -12985,6 +12985,8 @@ class ActPage(QDialog):
                                  "(то, что уже вписано в договор). Заполняются только пустые поля.\n"
                                  "После создания акта недостающие данные автомобиля дописываются в карточку.")
         self.btn_card.clicked.connect(lambda *_: self.from_card())
+        self.btn_card.setToolTip("Взять данные автомобиля из карточки клиента открытой папки.\n"
+                                 "Они встают поверх того, что сейчас в форме.")
         win._themed_buttons.append((self.btn_card, "datalist", False))
         head.addWidget(self.btn_card)
         self.btn_ai = QPushButton(" Перевести ИИ")
@@ -13297,8 +13299,7 @@ class ActPage(QDialog):
         folder = self.win.current_dir() or ""
         if folder != getattr(self, "_card_dir", None):   # новая папка клиента — данные автомобиля из его карточки
             self._card_dir = folder
-            if not self.form_filled():
-                self.from_card(auto=True)
+            self.from_card(auto=True)                    # в форме мог остаться автомобиль прошлого акта — карточка главнее
 
     def _load_sections(self):
         while self.tr_lay.count():
@@ -13517,31 +13518,49 @@ class ActPage(QDialog):
             out["ccm"] = f"{int(re.sub(r'\D', '', cc.group(1))):,}".replace(",", " ")
         return out
 
+    CAR_KEYS = ("brand", "model", "year", "mileage", "vin", "liters", "ccm")
+
     def from_card(self, auto=False):
-        """Заполнить пустые поля автомобиля из карточки клиента в открытой папке."""
+        """Данные автомобиля из карточки клиента в открытой папке — поверх того, что стоит в форме.
+        Если в форме остался другой автомобиль (от прошлого акта), его данные, которых в карточке нет, убираются."""
         folder = self.win.current_dir() or ""
         card = SW.card_load(folder, fallback=False) if folder and os.path.isdir(folder) else {}
         vals = self.card_car(card)
+        pairs = {key: str(card.get(ck) or "").strip() for key, ck in self.CARD_PAIRS}
         n = 0
-        for k, v in vals.items():
-            e = self.ed.get(k)
-            if e is not None and v and not e.text().strip():
-                e.setText(v)
-                n += 1
-        if "vin" in vals:
-            self._vin_edited(self.ed["vin"].text())
-        for key, ck in self.CARD_PAIRS:
-            ru = str(card.get(ck) or "").strip()
-            cd, cr = self.pair[key]
-            if ru and not cr.currentText().strip() and not cd.currentText().strip():
-                self._set_pair(cr, ru)
-                self._pair_changed(key, "ru")
-                n += 1
+        if vals or any(pairs.values()):
+            norm = lambda x: re.sub(r"\s+", "", str(x or "")).lower()
+            had = {k: self.ed[k].text().strip() for k in self.CAR_KEYS if k in self.ed}
+            other = any(vals.get(k) and had.get(k) and norm(vals[k]) != norm(had[k]) for k in ("vin", "brand", "model"))
+            for k in self.CAR_KEYS:
+                e = self.ed.get(k)
+                if e is None:
+                    continue
+                v = vals.get(k, "")
+                if not v and not other:
+                    continue                             # тот же автомобиль: чего в карточке нет — остаётся как вписано
+                if norm(e.text()) != norm(v):
+                    e.setText(v)
+                    n += 1
+            if vals.get("vin") or other:
+                self._vin_edited(self.ed["vin"].text())
+            for key, ru in pairs.items():
+                cd, cr = self.pair[key]
+                if not ru and not other:
+                    continue
+                if norm(cr.currentText()) != norm(ru):
+                    if not ru:
+                        self._set_pair(cd, "")
+                    self._set_pair(cr, ru)
+                    if ru:
+                        self._pair_changed(key, "ru")
+                    n += 1
         who = card.get("fio_short") or card.get("fio") or os.path.basename(folder.rstrip("\\/"))
         if n:
             self.win.show_toast(f"✔  Данные автомобиля взяты из карточки клиента: {who}", 3800)
         elif not auto:
-            self.win.show_toast("В карточке клиента этой папки нет новых данных автомобиля"
+            self.win.show_toast(("Данные автомобиля уже совпадают с карточкой клиента" if vals or any(pairs.values())
+                                 else "В карточке клиента этой папки нет данных автомобиля")
                                 if card else "В открытой папке нет карточки клиента", 3800)
         return n
 
