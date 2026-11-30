@@ -608,7 +608,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.22.18"
+APP_VERSION = "6.22.19"
 EDITION = "main"                 # main — основная, canon — для сканеров Canon
 APP_TITLE = "Stamp Studio" + (" Canon" if EDITION == "canon" else "")
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
@@ -10761,7 +10761,7 @@ class WordFillPage(QDialog):
                 two["hint"] = "встанет строкой под первым номером"
                 rows.append(two)
                 self._phone_refill = True
-            elif ph is not None:
+            elif ph is not None and not self._one_phone():
                 end = ph["cursors"][0].selectionEnd()
                 two = self._new_row("Второй телефон — если есть", "phone2", "virtual", [(end, end)])
                 two["virtual"], two["main"] = "phone2", ph
@@ -11722,6 +11722,15 @@ class WordFillPage(QDialog):
                     pos += 1
                 edit.setCursorPosition(pos)
         return new
+
+    def _one_phone(self):
+        """Договор таможенного представителя: у заказчика пишется один телефон — первый из договора на пригон."""
+        head, b = [], self.view.document().begin()
+        while b.isValid() and len(head) < 6:
+            if b.text().strip():
+                head.append(b.text().lower())
+            b = b.next()
+        return any("таможенного представителя" in t for t in head)
 
     def _phone_sync(self):
         """Второй телефон — строкой под первым, в реквизитах (первое место, где стоит номер)."""
