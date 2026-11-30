@@ -608,7 +608,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.22.17"
+APP_VERSION = "6.22.18"
 EDITION = "main"                 # main — основная, canon — для сканеров Canon
 APP_TITLE = "Stamp Studio" + (" Canon" if EDITION == "canon" else "")
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
@@ -901,6 +901,91 @@ TPL_FIX_RULES = (
 )
 
 
+def tpl_fix_file(path, backup=True) -> int:
+    """Сменившиеся адреса компаний в одном шаблоне. 1 — файл поправлен, 0 — править было нечего."""
+    tmp = path + ".new"
+    try:
+        wd = SW.WordDoc(path)
+        k = 0
+        for i in range(len(wd.pars)):
+            old = wd.text(i)
+            new = old
+            for pat, to in TPL_FIX_RULES:
+                new = pat.sub(to, new)
+            if new != old:
+                wd._set_text(i, new)
+                k += 1
+        if not k:
+            return 0
+        if backup:
+            tpl_backup(path)
+        wd.doc.save(tmp)
+        SW.WordDoc(tmp)
+        os.replace(tmp, path)
+        return 1
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return 0
+
+
+TPL_SAME = 1                                         # номер сверки с готовыми шаблонами; новая вёрстка — число больше
+
+
+def _tpl_plain(path) -> str:
+    """Весь текст шаблона одной строкой, без разницы в пробелах и пустых строках."""
+    wd = SW.WordDoc(path)
+    return " ".join(" ".join(wd.text(i) for i in range(len(wd.pars))).split())
+
+
+def tpl_same_text(force=False) -> int:
+    """Шаблон пользователя (переименованный или пересохранённый) слово в слово совпадает с готовым шаблоном программы,
+    а файл другой — значит, у него старая вёрстка: ставится новая. Имя и прежняя версия сохраняются."""
+    st = settings_load()
+    if not force and int(st.get("tpl_same") or 0) >= TPL_SAME:
+        return 0
+    n = 0
+    try:
+        import base64
+        import stamp_tpl_kit as _kit
+        fresh = []
+        tmp_dir = tempfile.mkdtemp(prefix="ss_tpl_")
+        for k, (_name, chunks) in enumerate(_kit.TEMPLATES):
+            data = base64.b64decode("".join(chunks))
+            f = os.path.join(tmp_dir, f"{k}.docx")
+            with open(f, "wb") as fh:
+                fh.write(data)
+            fresh.append((_tpl_plain(f), data))
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        names = [x for x in os.listdir(TPL_DIR) if x.lower().endswith(".docx") and not x.startswith("~$")]
+    except Exception:
+        fresh, names = [], []
+    for name in names:
+        path = os.path.join(TPL_DIR, name)
+        try:
+            with open(path, "rb") as fh:
+                have = fh.read()
+            if any(have == data for _t, data in fresh):
+                continue
+            plain = _tpl_plain(path)
+            data = next((d for t, d in fresh if t == plain and len(t) > 500), None)
+            if data is None:
+                continue
+            tpl_backup(path)
+            with open(path + ".new", "wb") as fh:
+                fh.write(data)
+            os.replace(path + ".new", path)
+            n += 1
+        except Exception:
+            pass
+    st = settings_load()
+    st["tpl_same"] = TPL_SAME
+    settings_save(st)
+    return n
+
+
 def tpl_fix_texts(force=False) -> int:
     """Сменившиеся адреса компаний — во всех шаблонах пользователя, в том числе переименованных и правленых.
     Меняется только сам адрес; прежняя версия шаблона сохраняется. Делается один раз на набор правок."""
@@ -913,30 +998,7 @@ def tpl_fix_texts(force=False) -> int:
     except OSError:
         names = []
     for name in names:
-        path = os.path.join(TPL_DIR, name)
-        tmp = path + ".new"
-        try:
-            wd = SW.WordDoc(path)
-            k = 0
-            for i in range(len(wd.pars)):
-                old = wd.text(i)
-                new = old
-                for pat, to in TPL_FIX_RULES:
-                    new = pat.sub(to, new)
-                if new != old:
-                    wd._set_text(i, new)
-                    k += 1
-            if k:
-                tpl_backup(path)
-                wd.doc.save(tmp)
-                SW.WordDoc(tmp)
-                os.replace(tmp, path)
-                n += 1
-        except Exception:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+        n += tpl_fix_file(os.path.join(TPL_DIR, name))
     st = settings_load()
     st["tpl_fix"] = TPL_FIXES
     settings_save(st)
@@ -9763,6 +9825,9 @@ class WordFillPage(QDialog):
         fixed = tpl_fix_texts()
         if fixed:
             QTimer.singleShot(600, lambda: self.win.show_toast(f"✔  В шаблонах обновлены адреса компаний: {fixed}", 5000))
+        same = tpl_same_text()                           # после адресов: текст сравнивается уже с действующими
+        if same:
+            QTimer.singleShot(900, lambda: self.win.show_toast(f"✔  Шаблоны обновлены до новой вёрстки: {same}", 5000))
         items = tpl_list()
         ic = draw_icon("word", self.win._icon_color())
         for name, path in items:
@@ -10062,7 +10127,9 @@ class WordFillPage(QDialog):
         for path in paths:
             try:
                 SW.WordDoc(path)                           # файл читается — значит, годится
-                tpl_add(path)
+                new = tpl_add(path)
+                if isinstance(new, str) and os.path.exists(new):
+                    tpl_fix_file(new, backup=False)
                 n += 1
             except Exception as e:
                 QMessageBox.warning(self, "Шаблоны", f"Не удалось добавить «{os.path.basename(path)}»:\n{e}")
@@ -10288,11 +10355,14 @@ class WordFillPage(QDialog):
             return
         try:
             SW.WordDoc(src)
+            tpl_backup(path)                             # прежний файл можно вернуть: «Вернуть прежнюю версию»
             shutil.copy2(src, path)
         except Exception as e:
             QMessageBox.warning(self, "Шаблон", f"Не удалось заменить файл:\n{e}")
             return
-        self.win.show_toast("✔  Файл шаблона заменён — название, поля и счётчик номеров остались")
+        fixed = tpl_fix_file(path, backup=False)         # в новом файле мог остаться старый адрес компании
+        self.win.show_toast("✔  Файл шаблона заменён — название, поля и счётчик номеров остались"
+                            + (". Адреса компаний обновлены на действующие" if fixed else ""), 5000)
 
     def tpl_delete(self, path):
         name = os.path.splitext(os.path.basename(path))[0]
