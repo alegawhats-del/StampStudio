@@ -608,7 +608,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.22.20"
+APP_VERSION = "6.22.21"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon
 APP_TITLE = "Stamp Studio" + (" Canon" if EDITION == "canon" else "")
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
@@ -9607,6 +9607,7 @@ class WordFillPage(QDialog):
         root.addLayout(head)
 
         self.empty = self._empty_state()
+        self.empty.installEventFilter(self)              # высота окна меняется — список шаблонов подстраивается
         root.addWidget(self.empty, 1)
         self.body_w = QWidget()
         body = QHBoxLayout(self.body_w)
@@ -9792,6 +9793,7 @@ class WordFillPage(QDialog):
         sub.setWordWrap(True)
         sub.setAttribute(Qt.WA_TransparentForMouseEvents)
         zl.addWidget(sub)
+        self.zone_sub = sub
         hb = QHBoxLayout()
         hb.addStretch(1)
         self.btn_pick = QPushButton("Выбрать файл Word…")
@@ -9814,6 +9816,7 @@ class WordFillPage(QDialog):
         self.lst_here = QListWidget()
         self.lst_here.setToolTip("Щелчок — открыть документ в редакторе")
         self.lst_here.itemClicked.connect(lambda it: self.win.word_fill(it.data(Qt.UserRole)))
+        self.lst_here.setMinimumHeight(64)
         v.addWidget(self.lst_here, 3)
         return w
 
@@ -9871,8 +9874,42 @@ class WordFillPage(QDialog):
             self.win.word_fill(path)
 
     def _tpl_fit(self):
-        self._list_fit(self.lst_tpl, 8)
         self._list_fit(self.lst_draft, 3)
+        self._list_fit(self.lst_tpl, self._tpl_rows())
+
+    def _tpl_rows(self):
+        """Сколько строк шаблонов помещается по высоте: остальному на экране тоже нужно место,
+        иначе список наезжает на поле «Перетащите сюда» и до шаблонов не дотянуться."""
+        lay = self.empty.layout()
+        if lay is None or self.empty.height() < 50:
+            return 8
+        m = lay.contentsMargins()
+        used, shown = m.top() + m.bottom(), 0
+        for i in range(lay.count()):
+            it = lay.itemAt(i)
+            wd = it.widget()
+            if wd is not None and wd.isHidden():
+                continue
+            shown += 1
+            if wd is self.lst_tpl or wd is self.zone:
+                continue
+            used += wd.height() if wd is self.lst_draft else it.minimumSize().height()
+        used += max(0, shown - 1) * max(0, lay.spacing())
+        pad = max(0, self.lst_tpl.height() - self.lst_tpl.viewport().height())
+        row = 56 if self.lst_tpl.wordWrap() else self.TPL_ROW
+        room = self.empty.height() - used - pad - 6
+        n = self.lst_tpl.count()
+        cols = max(1, self.lst_tpl.viewport().width() // max(1, self.lst_tpl.gridSize().width())) if self.lst_tpl.gridSize().isValid() else 1
+        want = min(8, max(1, -(-n // cols)))
+        sub = self.zone_sub
+        full = 128 + sub.heightForWidth(max(120, self.zone.width() - 40)) + 8
+        roomy = (room - full) // row >= want                # всё помещается — поле «Перетащите сюда» с пояснением
+        if sub.isHidden() == roomy:
+            sub.setVisible(roomy)
+        zone_h = full if roomy else 128
+        if self.zone.minimumHeight() != zone_h:
+            self.zone.setMinimumHeight(zone_h)
+        return max(2, min(8, (room - zone_h) // row))
 
     def _list_fit(self, lst, max_rows):
         """Колонки по ширине: самое длинное название видно целиком; высота — по числу строк."""
@@ -9908,8 +9945,8 @@ class WordFillPage(QDialog):
             lst.setFixedHeight(h)
 
     def eventFilter(self, obj, ev):
-        if ev.type() == QEvent.Resize and any(obj is getattr(self, n).viewport() for n in ("lst_tpl", "lst_draft")
-                                              if getattr(self, n, None) is not None):
+        if ev.type() == QEvent.Resize and (obj is getattr(self, "empty", None) or any(
+                obj is getattr(self, n).viewport() for n in ("lst_tpl", "lst_draft") if getattr(self, n, None) is not None)):
             QTimer.singleShot(0, self._tpl_fit)
         return super().eventFilter(obj, ev)
 
@@ -15185,10 +15222,15 @@ class InstallmentPage(QDialog):
         self.ed_cost.setToolTip("Общая стоимость по договору: автомобиль, таможня, доставка и вознаграждение исполнителя.\n"
                                 "Берётся из карточки клиента; можно вписать свою")
         self.ed_cost.textEdited.connect(lambda *_: self._auto_amount())
-        self.ed_customs = edit("необязательно — попадёт в приложение")
+        self.ed_customs = edit("вычитается из суммы в рассрочку")
+        self.ed_customs.setToolTip("Таможенная пошлина в рассрочку не входит: сумма в рассрочку =\n"
+                                   "стоимость ТС − таможенная пошлина − первый взнос")
+        self.ed_customs.textEdited.connect(lambda *_: self._auto_amount())
         self.ed_first = edit("первый взнос")
         self.ed_first.textEdited.connect(lambda *_: self._auto_amount())
-        self.ed_amount = edit("стоимость минус первый взнос")
+        self.ed_amount = edit("стоимость − пошлина − первый взнос")
+        self.ed_amount.setToolTip("Считается сама: стоимость ТС − таможенная пошлина − первый взнос.\n"
+                                  "Можно вписать свою — тогда она не пересчитывается, пока поле не очистить.")
         self.ed_amount.textEdited.connect(lambda *_: setattr(self, "_amount_auto", False))
         self._amount_auto = True
         f.addRow("Стоимость ТС:", self.ed_cost)
@@ -15330,9 +15372,9 @@ class InstallmentPage(QDialog):
     def _auto_amount(self):
         if not self._amount_auto and self.ed_amount.text().strip():
             return
-        c, f_ = INST._d(self.ed_cost.text()), INST._d(self.ed_first.text())
+        c, f_, cu = INST._d(self.ed_cost.text()), INST._d(self.ed_first.text()), INST._d(self.ed_customs.text())
         if c is not None and c > 0:
-            val = c - (f_ or 0)
+            val = c - (cu or 0) - (f_ or 0)              # пошлина и первый взнос в рассрочку не идут
             self._amount_auto = True
             self.ed_amount.blockSignals(True)
             self.ed_amount.setText(INST.money(val).replace(",00", "") if val > 0 else "")
