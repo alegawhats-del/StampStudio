@@ -608,7 +608,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.22.21"
+APP_VERSION = "6.22.22"
 EDITION = "main"                 # main — основная, canon — для сканеров Canon
 APP_TITLE = "Stamp Studio" + (" Canon" if EDITION == "canon" else "")
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
@@ -15193,6 +15193,25 @@ class InstallmentPage(QDialog):
         note = QLabel("график платежей и приложение к договору")
         note.setObjectName("hint")
         head.addWidget(note, 1)
+        self.b_take = QPushButton(" Из договора")
+        self.b_take.setIcon(draw_icon("refresh", win._icon_color()))
+        self.b_take.setIconSize(QSize(15, 15))
+        self.b_take.setCursor(Qt.PointingHandCursor)
+        self.b_take.setToolTip("Взять данные договора из карточки клиента открытой папки:\n"
+                               "номер и дату договора, стоимость, таможенную пошлину.\n"
+                               "Встают поверх того, что сейчас вписано.")
+        self.b_take.clicked.connect(lambda *_: self.take())
+        win._themed_buttons.append((self.b_take, "refresh", False))
+        head.addWidget(self.b_take)
+        self.b_clear = QPushButton(" Очистить")
+        self.b_clear.setIcon(draw_icon("trash", win._icon_color()))
+        self.b_clear.setIconSize(QSize(15, 15))
+        self.b_clear.setCursor(Qt.PointingHandCursor)
+        self.b_clear.setToolTip("Стереть суммы, срок и данные договора — начать расчёт с чистого листа.\n"
+                                "Ставка и вид графика остаются.")
+        self.b_clear.clicked.connect(lambda *_: self.clear(say=True))
+        win._themed_buttons.append((self.b_clear, "trash", False))
+        head.addWidget(self.b_clear)
         b_duty = QPushButton(" Таможенные платежи")
         b_duty.setIcon(draw_icon("duty", win._icon_color()))
         b_duty.setIconSize(QSize(15, 15))
@@ -15223,7 +15242,7 @@ class InstallmentPage(QDialog):
         self.ed_cost.setToolTip("Общая стоимость по договору: автомобиль, таможня, доставка и вознаграждение исполнителя.\n"
                                 "Берётся из карточки клиента; можно вписать свою")
         self.ed_cost.textEdited.connect(lambda *_: self._auto_amount())
-        self.ed_customs = edit("вычитается из суммы в рассрочку")
+        self.ed_customs = edit("в рассрочку не входит")
         self.ed_customs.setToolTip("Таможенная пошлина в рассрочку не входит: сумма в рассрочку =\n"
                                    "стоимость ТС − таможенная пошлина − первый взнос")
         self.ed_customs.textEdited.connect(lambda *_: self._auto_amount())
@@ -15344,8 +15363,44 @@ class InstallmentPage(QDialog):
         self.refresh()
 
     # ---- данные
+    def clear(self, say=False):
+        """Чистый лист: суммы, срок, льгота и данные договора стираются; ставка и вид графика остаются."""
+        for ed in (self.ed_cost, self.ed_customs, self.ed_first, self.ed_amount, self.ed_months, self.ed_no, self.ed_date):
+            ed.blockSignals(True)
+            ed.clear()
+            ed.blockSignals(False)
+        self._amount_auto = True
+        self.chk_grace.setChecked(False)
+        self.lbl_card.setText("")
+        self.recalc()
+        if say:
+            self.win.show_toast("Расчёт рассрочки очищен", 2200)
+
+    def take(self):
+        """Данные договора из открытой папки — поверх вписанного."""
+        folder = self.win.current_dir() or ""
+        try:
+            card = SW.card_load(folder) or {}
+        except Exception:
+            card = {}
+        if not card:
+            self.win.show_toast("В открытой папке нет карточки клиента — сначала сделайте договор", 3800)
+            return
+        self.clear()
+        self.refresh()
+        got = [e for e in (self.ed_no, self.ed_date, self.ed_cost, self.ed_customs) if e.text().strip()]
+        who = SW.derive(card).get("fio_short") or card.get("fio") or os.path.basename(folder.rstrip("\\/"))
+        self.win.show_toast(f"✔  Данные договора взяты из папки: {who}" if got
+                            else "В карточке клиента этой папки нет данных договора", 3800)
+
     def refresh(self):
-        """Подставить из карточки клиента открытой папки то, что ещё не вписано."""
+        """Подставить из карточки клиента открытой папки то, что ещё не вписано.
+        Открыта другая папка — прошлый расчёт стирается: он от другого договора."""
+        folder = os.path.normcase(os.path.abspath(self.win.current_dir() or "")) if self.win.current_dir() else ""
+        if getattr(self, "_dir", None) not in (None, folder):
+            self._dir = folder
+            self.clear()
+        self._dir = folder
         try:
             card = SW.card_load(self.win.current_dir()) or {}
         except Exception:
