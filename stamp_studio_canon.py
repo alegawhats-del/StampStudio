@@ -608,7 +608,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.22.22"
+APP_VERSION = "6.22.23"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon
 APP_TITLE = "Stamp Studio" + (" Canon" if EDITION == "canon" else "")
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
@@ -11073,6 +11073,9 @@ class WordFillPage(QDialog):
         self._say(f"Папка клиента: {os.path.basename(d)}. Подставлено полей: {n}" if n else
                   f"Папка клиента: {os.path.basename(d)}. Карточки в ней пока нет — она появится, когда сохраните документ")
 
+    # рассрочка — это способ оплаты той же стоимости, а не доплата: взнос и платёж в итог не складываются
+    RE_NOT_PART = re.compile(r"взнос|рассрочк|ежемесячн\w*\s+плат", re.I)
+
     def _recalc(self):
         """«Итого» и «Общая стоимость» — сумма остальных сумм той же таблицы; составные значения."""
         for tot in self.rows:
@@ -11084,7 +11087,7 @@ class WordFillPage(QDialog):
             if not (not tot["edit"].text().strip() or tot["auto"] or ready):
                 continue
             parts = [r for r in self.rows if r is not tot and (r["kind"] == "sum" or (r["kind"] == "cell" and r["key"].startswith("sum_")))
-                     and not r.get("total")
+                     and not r.get("total") and not self.RE_NOT_PART.search(r.get("label") or "")
                      and r.get("table") and r.get("table") == tot.get("table") and r["edit"] is not None]
             lead = lambda t: (re.match(r"\s*\d[\d \u00a0]*(?:[.,]\d{1,2})?", t) or re.match("", t)).group(0)
             nums = [SW.parse_number(r["edit"].text())
