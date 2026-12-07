@@ -275,6 +275,82 @@ def build_docx(template, data, res, out_path):
     return out_path
 
 
+_MONTHS = ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября",
+           "ноября", "декабря")
+
+
+def parse_docx(path):
+    """Условия рассрочки из готового приложения — чтобы пересчитать его. None, если это не такое приложение.
+    Ключи: contract_no, contract_date (ДД.ММ.ГГГГ), cost, customs, first, amount, months, rate, kind, grace_months, grace_rate
+    — строки, пустые там, где в документе этого нет."""
+    import docx
+    try:
+        doc = docx.Document(path)
+    except Exception:
+        return None
+    num = lambda t: (re.search(r"\d[\d \u00a0]*(?:[.,]\d{1,2})?", t) or re.match("", t)).group(0).replace("\u00a0", " ").strip()
+    out = {k: "" for k in ("contract_no", "contract_date", "cost", "customs", "first", "amount", "months", "rate", "kind",
+                           "grace_months", "grace_rate")}
+    seen = 0
+    for par in doc.paragraphs:
+        t = " ".join(par.text.split())
+        if t.startswith("Приложение №") and "к Договору" in t:
+            m = re.search(r"к Договору №\s*(.+?)\s+от\s+(.*)$", t)
+            if m:
+                out["contract_no"] = "" if set(m.group(1)) <= set("_ ") else m.group(1).strip()
+                d = re.search(r"«?(\d{1,2})»?\s+([а-яё]+)\s+(\d{4})", m.group(2), re.I)
+                if d and d.group(2).lower() in _MONTHS:
+                    out["contract_date"] = f"{int(d.group(1)):02d}.{_MONTHS.index(d.group(2).lower()) + 1:02d}.{d.group(3)}"
+                else:
+                    d = re.search(r"(\d{1,2})\.(\d{1,2})\.(\d{4})", m.group(2))
+                    if d:
+                        out["contract_date"] = f"{int(d.group(1)):02d}.{int(d.group(2)):02d}.{d.group(3)}"
+        elif t.startswith("Стоимость транспортного средства"):
+            out["cost"] = num(t)
+        elif t.startswith("Таможенная пошлина"):
+            out["customs"] = num(t)
+        elif t.startswith("Сумма первого взноса"):
+            out["first"] = num(t)
+        elif re.match(r"Сумма [\d\s\u00a0,.]+российских рублей в рассрочку", t):
+            seen += 1
+            out["amount"] = num(t)
+            m = re.search(r"под\s+([\d.,]+)\s*% годовых первые\s+(\d+)\s+месяц\w*, далее\s+([\d.,]+)\s*%", t)
+            if m:
+                out["grace_rate"], out["grace_months"], out["rate"] = m.group(1), m.group(2), m.group(3)
+            else:
+                m = re.search(r"под\s+([\d.,]+)\s*%", t)
+                if m:
+                    out["rate"] = m.group(1)
+            m = re.search(r"\bна\s+(\d+)\s+месяц", t)
+            if m:
+                out["months"] = m.group(1)
+        elif t.startswith("Сумма рассрочки"):
+            seen += 1
+            out["amount"] = out["amount"] or num(t)
+        elif t.startswith("Установленный срок рассрочки"):
+            seen += 1
+            out["months"] = out["months"] or num(t)
+        elif t.startswith("Ставка рассрочки") and not out["rate"]:
+            out["rate"] = (re.search(r"([\d.,]+)\s*%", t) or re.match("()", t)).group(1)
+    if seen < 2 or not out["amount"]:
+        return None
+    rows = []
+    for tb in doc.tables:                                # вид графика — по таблице: погашение равными частями или нет
+        head = " ".join(c.text for c in tb.rows[0].cells).lower() if tb.rows else ""
+        if "остаток" in head and "погашение" in head:
+            for r in tb.rows[1:]:
+                c = [x.text.strip() for x in r.cells]
+                if c and c[0].isdigit() and len(c) >= 5:
+                    rows.append((_d(c[2]), _d(c[3]), _d(c[4])))
+            break
+    if not out["months"] and rows:
+        out["months"] = str(len(rows))
+    body = rows[int(out["grace_months"] or 0):-1]
+    if body and any(i for _p, i, _t in body):            # с процентами виды различаются; без процентов графики одинаковые
+        out["kind"] = "standard" if len({p for p, _i, _t in body}) == 1 else "annuity"
+    return out
+
+
 def selftest():
     D = Decimal
     r = calculate("845250", 23, 0)                       # пример из приложения: 0 %, 23 месяца

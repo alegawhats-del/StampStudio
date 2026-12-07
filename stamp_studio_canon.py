@@ -608,7 +608,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.22.23"
+APP_VERSION = "6.22.24"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon
 APP_TITLE = "Stamp Studio" + (" Canon" if EDITION == "canon" else "")
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
@@ -9677,6 +9677,17 @@ class WordFillPage(QDialog):
         self.chk_pdf.setChecked(bool(settings_load().get("word_save_pdf", False)))
         self.chk_pdf.toggled.connect(lambda on: self._save_opt("word_save_pdf", bool(on)))
         foot.addWidget(self.chk_pdf)
+        self.b_reinst = QPushButton(" Пересчитать рассрочку…")
+        self.b_reinst.setIcon(draw_icon("datalist", self.win._icon_color()))
+        self.b_reinst.setIconSize(QSize(14, 14))
+        self.b_reinst.setMinimumHeight(36)
+        self.b_reinst.setCursor(Qt.PointingHandCursor)
+        self.b_reinst.setToolTip("Открыть расчёт рассрочки с условиями из этого приложения: поменять суммы, срок или ставку —\n"
+                                 "таблица платежей пересчитается, приложение сохранится в этот же файл.")
+        self.b_reinst.clicked.connect(lambda *_: self.reinstall())
+        self.b_reinst.hide()
+        self.win._themed_buttons.append((self.b_reinst, "datalist", False))
+        foot.addWidget(self.b_reinst)
         self.b_draft = QPushButton(" В черновик")
         self.b_draft.setIcon(draw_icon("pen", self.win._icon_color()))
         self.b_draft.setIconSize(QSize(14, 14))
@@ -10411,6 +10422,16 @@ class WordFillPage(QDialog):
             QMessageBox.warning(self, "Шаблон", f"Не удалось удалить:\n{e}")
         self.tpl_reload()
 
+    def reinstall(self):
+        """Открытое приложение с рассрочкой — в расчёт рассрочки: поменять суммы и пересчитать график."""
+        if self.wd is None or not self.path:
+            return
+        path = self.path
+        self.win.open_installment_page()
+        pg = self.win._inst_page
+        if not pg.load_doc(path):
+            self.win.show_toast("Не удалось прочитать условия рассрочки из этого документа", 3800)
+
     def _ask_unsaved(self):
         """Документ не сохранён: 'keep' — в черновик, 'drop' — закрыть так, '' — остаться."""
         if self._tpl_mode:
@@ -10461,6 +10482,7 @@ class WordFillPage(QDialog):
         self.body_w.setVisible(not on)
         for wdg in (self.b_save, self.b_draft, self.chk_pdf, self.lbl_client, self.b_card, self.b_dir, self.b_tpl):
             wdg.setVisible(not on)
+        self.b_reinst.setVisible(not on and bool(getattr(self, "_inst_doc", False)) and self.wd is not None)
         if not on and self._tpl_mode:                    # шаблон — не документ клиента: ни черновика, ни карточки
             for wdg in (self.b_draft, self.chk_pdf, self.lbl_client, self.b_card, self.b_dir):
                 wdg.setVisible(False)
@@ -10836,6 +10858,8 @@ class WordFillPage(QDialog):
         self.client_dir = self.win.current_dir() if tpl_is(path) else os.path.dirname(path)   # шаблон — в папку клиента
         self._build_panel()
         self._tpl_ui()
+        self._inst_doc = bool(not self._tpl_mode and not tpl_is(path) and INST.parse_docx(path))
+        self.b_reinst.setVisible(self._inst_doc and not self.empty.isVisible())
         if self._tpl_mode:                               # правка шаблона: в документ ничего не подставляется
             self._paint_marks()
             self.lbl_info.setText("Правка шаблона: меняйте текст прямо в документе — щёлкните и печатайте, или «Найти и "
@@ -15365,8 +15389,41 @@ class InstallmentPage(QDialog):
         self.refresh()
 
     # ---- данные
+    def load_doc(self, path):
+        """Условия из готового приложения — чтобы поменять суммы и пересчитать график. True — получилось."""
+        d = INST.parse_docx(path)
+        if not d:
+            return False
+        self.clear()
+        self._dir = os.path.normcase(os.path.abspath(self.win.current_dir() or "")) if self.win.current_dir() else ""
+        for ed, key in ((self.ed_no, "contract_no"), (self.ed_date, "contract_date"), (self.ed_cost, "cost"),
+                        (self.ed_customs, "customs"), (self.ed_first, "first"), (self.ed_months, "months")):
+            ed.blockSignals(True)
+            ed.setText(d[key])
+            ed.blockSignals(False)
+        if d["rate"]:
+            self.ed_rate.setText(d["rate"])
+        if d["kind"]:
+            self.cmb_kind.setCurrentIndex(max(0, self.cmb_kind.findData(d["kind"])))
+        if d["grace_months"]:
+            self.ed_gm.setText(d["grace_months"])
+            self.ed_gr.setText(d["grace_rate"] or "0")
+            self.chk_grace.setChecked(True)
+        c, cu, f_, a = (INST._d(d[k]) for k in ("cost", "customs", "first", "amount"))
+        auto = c is not None and a is not None and a == c - (cu or 0) - (f_ or 0)
+        self._amount_auto = bool(auto)                     # сумма «своя» — её не пересчитывать, пока не сотрут
+        self.ed_amount.blockSignals(True)
+        self.ed_amount.setText(INST.money(a).rsplit(",", 1)[0] if a is not None and a == a.to_integral_value() else d["amount"])
+        self.ed_amount.blockSignals(False)
+        self._edit_path = path
+        self.lbl_card.setText(f"Правка приложения: {os.path.basename(path)}. Поменяйте суммы или срок — график "
+                              "пересчитается; «Создать приложение Word…» запишет его в этот же файл.")
+        self.recalc()
+        return True
+
     def clear(self, say=False):
         """Чистый лист: суммы, срок, льгота и данные договора стираются; ставка и вид графика остаются."""
+        self._edit_path = ""
         for ed in (self.ed_cost, self.ed_customs, self.ed_first, self.ed_amount, self.ed_months, self.ed_no, self.ed_date):
             ed.blockSignals(True)
             ed.clear()
@@ -15499,8 +15556,11 @@ class InstallmentPage(QDialog):
         date = f"«{d[0]:02d}» {SW.MONTHS[d[1] - 1]} {d[2]}" if d else ""
         folder = self.win.current_dir()
         name = AI.clean_filename(f"Приложение № 2 к договору {no} — рассрочка" if no else "Приложение № 2 — рассрочка")
-        out, _ = QFileDialog.getSaveFileName(self, "Сохранить приложение", os.path.join(folder, name + ".docx"),
-                                             "Документ Word (*.docx)")
+        start = os.path.join(folder, name + ".docx")
+        old = getattr(self, "_edit_path", "")
+        if old and os.path.isdir(os.path.dirname(old)):    # правка готового приложения — в тот же файл
+            start = old
+        out, _ = QFileDialog.getSaveFileName(self, "Сохранить приложение", start, "Документ Word (*.docx)")
         if not out:
             return
         if not out.lower().endswith(".docx"):
@@ -15517,6 +15577,12 @@ class InstallmentPage(QDialog):
         except Exception as e:
             QMessageBox.critical(self, "Рассрочка", f"Не удалось создать приложение:\n{e}")
             return
+        self._edit_path = out
+        wp = getattr(self.win, "_word_page", None)
+        if wp is not None and wp.wd is not None and os.path.normcase(os.path.abspath(wp.path or "")) == os.path.normcase(os.path.abspath(out)):
+            wp.wd = None                                   # в редакторе был открыт прежний вариант — он устарел
+            wp.path = ""
+            wp.show_empty(True)
         self.win.reload_files()
         self.win.ai_mode(False)
         self.win.open_word(out, quiet=True)
