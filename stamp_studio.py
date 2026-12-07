@@ -608,7 +608,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.22.25"
+APP_VERSION = "6.22.26"
 EDITION = "main"                 # main — основная, canon — для сканеров Canon
 APP_TITLE = "Stamp Studio" + (" Canon" if EDITION == "canon" else "")
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
@@ -931,7 +931,7 @@ def tpl_fix_file(path, backup=True) -> int:
         return 0
 
 
-TPL_SAME = 2                                         # номер сверки с готовыми шаблонами; новая вёрстка — число больше
+TPL_SAME = 3                                         # номер сверки с готовыми шаблонами; новая вёрстка — число больше
 
 
 def _tpl_plain(path) -> str:
