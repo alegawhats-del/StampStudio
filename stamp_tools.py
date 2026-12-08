@@ -151,6 +151,71 @@ class RateError(Exception):
     """Не удалось получить курс (нет интернета или сервис недоступен)."""
 
 
+# валюты для произвольного пересчёта: (код, название, знак)
+CURRENCIES = (("RUB", "Российский рубль", "₽"), ("BYN", "Белорусский рубль", "Br"), ("EUR", "Евро", "€"),
+              ("USD", "Доллар США", "$"), ("CNY", "Китайский юань", "¥"), ("PLN", "Польский злотый", "zł"),
+              ("KZT", "Казахстанский тенге", "₸"), ("GBP", "Фунт стерлингов", "£"), ("CHF", "Швейцарский франк", "Fr"),
+              ("JPY", "Японская иена", "¥"), ("KRW", "Южнокорейская вона", "₩"), ("AED", "Дирхам ОАЭ", "AED"),
+              ("TRY", "Турецкая лира", "₺"), ("GEL", "Грузинский лари", "₾"), ("UAH", "Украинская гривна", "₴"),
+              ("AMD", "Армянский драм", "֏"), ("KGS", "Киргизский сом", "сом"), ("CZK", "Чешская крона", "Kč"),
+              ("SEK", "Шведская крона", "kr"), ("NOK", "Норвежская крона", "kr"))
+CUR_SIGN = {c: sign for c, _n, sign in CURRENCIES}
+
+
+def fetch_pair(a, b, on_date=None, source="google"):
+    """Курс любой пары: сколько валюты b за 1 единицу a. {rate, date, source}. Бросает RateError.
+    google — как показывает Google сейчас (нет прямой пары — через доллар); nbrb — через официальные курсы НБ РБ на дату."""
+    a, b = str(a).upper(), str(b).upper()
+    today = datetime.date.today().strftime("%d.%m.%Y")
+    if a == b:
+        return {"rate": 1.0, "date": today, "source": ""}
+    if source == "google":
+        try:
+            try:
+                rate = _google(a, b)
+            except Exception:
+                rate = _google(a, "USD") * _google("USD", b)
+        except Exception as e:
+            raise RateError("Google: " + str(e))
+        return {"rate": rate, "date": today, "source": "Google"}
+    try:
+        d = ""
+        if a == "BYN":
+            ra = 1.0
+        else:
+            ra, d = _nbrb(a, on_date)
+        if b == "BYN":
+            rb = 1.0
+        else:
+            rb, d2 = _nbrb(b, on_date)
+            d = d or d2
+    except Exception as e:
+        raise RateError(str(e))
+    if ra <= 0 or rb <= 0:
+        raise RateError("нулевой курс")
+    try:
+        d = datetime.date.fromisoformat(d).strftime("%d.%m.%Y")
+    except Exception:
+        d = d or today
+    return {"rate": ra / rb, "date": d, "source": "Нацбанк РБ"}
+
+
+def fmt_rate(rate):
+    """Курс для показа: крупный — четыре знака, мелкий (1 ₽ в €) — шесть значащих."""
+    try:
+        r = float(rate)
+    except (TypeError, ValueError):
+        return ""
+    if r <= 0:
+        return ""
+    if r >= 1:
+        return fmt_plain(r, 4)
+    dec = 4
+    while dec < 12 and r * 10 ** dec < 100000:
+        dec += 1
+    return ("%.*f" % (dec, r)).rstrip("0").rstrip(".")
+
+
 def convert(amount, rate, decimals=2):
     """Сумма × курс. amount и rate — числа или строки с запятой/точкой."""
     a, r = _num(amount), _num(rate)

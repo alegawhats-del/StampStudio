@@ -50,6 +50,7 @@ from PySide6.QtCore import QFile
 from PySide6.QtGui import QShortcut
 import datetime
 import re
+from decimal import Decimal
 import stamp_ai as AI
 import stamp_word as SW
 import stamp_cloud as CLOUD
@@ -608,7 +609,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.22.28"
+APP_VERSION = "6.23.0"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon
 APP_TITLE = "Stamp Studio" + (" Canon" if EDITION == "canon" else "")
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
@@ -9428,6 +9429,11 @@ class ClientCardDialog(QDialog):
                 self.cmb_old.addItem(name, name)
             self.cmb_old.activated.connect(self._take_old)
             row_b.addWidget(self.cmb_old)
+        self.b_wipe = QPushButton("Очистить")
+        self.b_wipe.setToolTip("Стереть все поля карточки в этом окне.\n"
+                               "Карточка в папке изменится только после «Сохранить».")
+        self.b_wipe.clicked.connect(lambda *_: [e.clear() for e in self.edits.values()])
+        row_b.addWidget(self.b_wipe)
         row_b.addStretch(1)
         ok = QPushButton("Сохранить")
         ok.setObjectName("primary")
@@ -9635,6 +9641,12 @@ class WordFillPage(QDialog):
         self.b_today = b_today
         b_today.clicked.connect(lambda: self.ed_all_date.setText(AI.today().strftime("%d.%m.%Y")))
         drow.addWidget(b_today)
+        self.b_wipe = QPushButton("Очистить")
+        self.b_wipe.setToolTip("Стереть всё введённое в этот документ: он откроется заново, пустым,\n"
+                               "без данных из карточки клиента. Постоянные реквизиты шаблона остаются.\n"
+                               "Файлы на диске и сама карточка не меняются.")
+        self.b_wipe.clicked.connect(lambda *_: self.clear_fields())
+        drow.addWidget(self.b_wipe)
         side.addLayout(drow)
         self.lbl_cnt = QLabel("")
         self.lbl_cnt.setObjectName("hint")
@@ -10233,7 +10245,7 @@ class WordFillPage(QDialog):
         self.b_save.setToolTip("Записать правки в сам шаблон. Прежняя версия сохраняется — её можно вернуть\n"
                                "правой кнопкой по шаблону: «Вернуть прежнюю версию»." if on else
                                "Сохранить документ новым файлом Word. Исходный файл остаётся нетронутым.")
-        for w in (self.sc, self.ed_all_date, self.b_today):
+        for w in (self.sc, self.ed_all_date, self.b_today, self.b_wipe):
             w.setEnabled(not on)
         if on:
             self.lbl_cnt.setText("поля шаблона — здесь только для справки")
@@ -10421,6 +10433,24 @@ class WordFillPage(QDialog):
         except OSError as e:
             QMessageBox.warning(self, "Шаблон", f"Не удалось удалить:\n{e}")
         self.tpl_reload()
+
+    def clear_fields(self):
+        """Стереть введённое: документ открывается заново, без данных из карточки клиента."""
+        if self.wd is None or not self.path or self._tpl_mode:
+            return
+        if QMessageBox.question(self, "Очистить поля",
+                                "Стереть всё введённое в этот документ?\n\n"
+                                "Он откроется заново, пустым — без данных из карточки клиента.\n"
+                                "Файлы на диске и сама карточка не изменятся.") != QMessageBox.Yes:
+            return
+        path = self.path
+        self._blank_next = True
+        try:
+            self.load(path)
+        finally:
+            self._blank_next = False
+        self.show_empty(False)
+        self._say("Поля очищены")
 
     def reinstall(self):
         """Открытое приложение с рассрочкой — в расчёт рассрочки: поменять суммы и пересчитать график."""
@@ -10711,6 +10741,7 @@ class WordFillPage(QDialog):
         self.wd = SW.WordDoc(path)
         self.path = path
         self._tpl_mode = bool(getattr(self, "_tpl_next", False)) and tpl_is(path)
+        blank = bool(self.__dict__.pop("_blank_next", False))    # «Очистить»: без подстановки из карточки
         self._extras_data = []                       # доп. услуги — у каждого документа свои
         self._draft_id = ""
         self._draft_sig = None
@@ -10868,8 +10899,9 @@ class WordFillPage(QDialog):
         for r in rows:                                   # запомненные постоянные реквизиты — сразу в документ
             if r.get("fixed") and r["current"] and r["edit"] is not None:
                 self._write(r, r["current"])
-        self._apply_card()
-        self._price_from_contract()
+        if not blank:
+            self._apply_card()
+            self._price_from_contract()
         if getattr(self, "_phone_refill", False):       # номера из готового документа — снова двумя строками
             self._phone_refill = False
             self._phone_sync()
@@ -14194,6 +14226,22 @@ class RatesThread(QThread):
             self.done.emit(None, str(e))
 
 
+class FxThread(QThread):
+    """Курс произвольной пары валют."""
+    done = Signal(object, str, str)     # (курс|None, ошибка, пара)
+
+    def __init__(self, a, b, on_date=None, source="google", parent=None):
+        super().__init__(parent)
+        self.a, self.b, self.on_date, self.source = a, b, on_date, source
+
+    def run(self):
+        pair = f"{self.a}/{self.b}"
+        try:
+            self.done.emit(TOOLS.fetch_pair(self.a, self.b, self.on_date, self.source), "", pair)
+        except Exception as e:
+            self.done.emit(None, str(e), pair)
+
+
 def _tools_owner(widget):
     """Панель инструментов, в которой лежит виджет."""
     w = widget
@@ -14261,7 +14309,7 @@ class ToolsPanel(QWidget):
     """Инструменты для заполнения документов. Стоят сбоку окна и не закрывают документ:
     выделил число или ФИО в документе — оно уже в панели, значок ↵ вставляет результат обратно."""
 
-    TABS = ("currency", "case", "decline", "words", "power")
+    TABS = ("currency", "free", "case", "decline", "words", "power")
 
     def __init__(self, win, page=False):
         super().__init__()
@@ -14279,6 +14327,13 @@ class ToolsPanel(QWidget):
         ttl = QLabel("ИНСТРУМЕНТЫ")
         ttl.setObjectName("paneltitle")
         head.addWidget(ttl, 1)
+        self.btn_clear = QToolButton()
+        self.btn_clear.setObjectName("ghost")
+        self.btn_clear.setIconSize(QSize(16, 16))
+        self.btn_clear.setCursor(Qt.PointingHandCursor)
+        self.btn_clear.setToolTip("Очистить введённое на этой вкладке. Курсы валют остаются.")
+        self.btn_clear.clicked.connect(lambda: self.clear_inputs())
+        head.addWidget(self.btn_clear)
         self.btn_detach = QToolButton()
         self.btn_detach.setObjectName("ghost")
         self.btn_detach.setIconSize(QSize(16, 16))
@@ -14296,6 +14351,7 @@ class ToolsPanel(QWidget):
         self.tabs = None
         if page:
             ttl.hide()
+            self.btn_clear.hide()
             self.btn_detach.hide()
             self.btn_close.hide()
             grid = QGridLayout()
@@ -14320,7 +14376,8 @@ class ToolsPanel(QWidget):
                 return fr, stretch
 
             cols = (((card("ВАЛЮТЫ", self._tab_currency(), 1),), 10),
-                    ((card("ПАДЕЖИ", self._tab_decline(), 1), card("ЛОШАДИНЫЕ СИЛЫ ⇄ КИЛОВАТТЫ", self._tab_power())), 10),
+                    ((card("ЛЮБЫЕ ВАЛЮТЫ", self._tab_free()), card("ПАДЕЖИ", self._tab_decline(), 1),
+                      card("ЛОШАДИНЫЕ СИЛЫ ⇄ КИЛОВАТТЫ", self._tab_power())), 10),
                     ((card("РЕГИСТР", self._tab_case(), 1), card("СУММА ПРОПИСЬЮ", self._tab_words())), 11))
             for cards, k in cols:
                 cw = QWidget()
@@ -14354,12 +14411,15 @@ class ToolsPanel(QWidget):
             self.tabs.setUsesScrollButtons(False)
             self.tabs.tabBar().setExpanding(False)
             self.tabs.addTab(self._tab_currency(), "Валюты")
+            self.tabs.addTab(self._tab_free(), "Обмен")
             self.tabs.addTab(self._tab_case(), "Регистр")
             self.tabs.addTab(self._tab_decline(), "Падежи")
-            self.tabs.addTab(self._tab_words(), "Прописью")
+            self.tabs.addTab(self._tab_words(), "Сумма")
             self.tabs.addTab(self._tab_power(), "кВт")
-            self.tabs.setTabToolTip(3, "Сумма прописью")
-            self.tabs.setTabToolTip(4, "Лошадиные силы ⇄ киловатты")
+            self.tabs.setTabToolTip(0, "Рубли, евро и белорусские рубли — для таможенных расчётов")
+            self.tabs.setTabToolTip(1, "Пересчёт из любой валюты в любую")
+            self.tabs.setTabToolTip(4, "Сумма прописью")
+            self.tabs.setTabToolTip(5, "Лошадиные силы ⇄ киловатты")
             self.tabs.currentChanged.connect(self._tab_changed)
             root.addWidget(self.tabs, 1)
         self.chk_sel = QCheckBox("Брать выделенное в документе")
@@ -14388,6 +14448,8 @@ class ToolsPanel(QWidget):
         self.btn_close.setIcon(draw_icon("close", col))
         self.btn_detach.setIcon(draw_icon("external", col))
         self.btn_rates.setIcon(draw_icon("refresh", col))
+        self.btn_fx.setIcon(draw_icon("refresh", col))
+        self.btn_clear.setIcon(draw_icon("trash", col))
         for cl in self.findChildren(CopyLine):
             cl.retint()
         self.set_detached(getattr(self, "_detached", False))
@@ -14414,6 +14476,8 @@ class ToolsPanel(QWidget):
 
     def showEvent(self, e):
         super().showEvent(e)
+        self._tabs_room = None
+        QTimer.singleShot(0, self._tabs_fit)
         if not self.page:
             self._sel_timer.start()
         if not getattr(self, "_rates_asked", False):     # курс берётся сам при первом открытии
@@ -14429,6 +14493,8 @@ class ToolsPanel(QWidget):
         self._rates_asked = True
         if settings_load().get("rates_auto", True) and not any(ed.text().strip() for ed in self.rate.values()):
             self.load_rates()
+        if settings_load().get("rates_auto", True) and not self.fx_rate.text().strip():
+            self._fx_load()
 
     def hideEvent(self, e):
         super().hideEvent(e)
@@ -14437,8 +14503,28 @@ class ToolsPanel(QWidget):
     def resizeEvent(self, e):
         super().resizeEvent(e)
         self._case_place()
+        self._tabs_fit()
         if self.page:
             self._page_place()
+
+    TAB_FITS = ("", "QTabBar::tab { padding: 5px 5px; margin-right: 1px; }",
+                "QTabBar::tab { padding: 5px 4px; margin-right: 1px; }",
+                "QTabBar::tab { padding: 4px 3px; margin-right: 1px; font-size: 9pt; }",
+                "QTabBar::tab { padding: 4px 2px; margin-right: 0px; font-size: 8pt; }")
+
+    def _tabs_fit(self):
+        """Шесть вкладок в узкой панели: поля у ярлыков сжимаются ровно настолько, чтобы все были видны."""
+        if self.tabs is None or self.tabs.width() < 40:
+            return
+        bar, room = self.tabs.tabBar(), self.tabs.width() - 2
+        if getattr(self, "_tabs_room", None) == room:
+            return
+        self._tabs_room = room
+        for css in self.TAB_FITS:
+            if bar.styleSheet() != css:
+                bar.setStyleSheet(css)
+            if sum(bar.tabRect(i).width() for i in range(bar.count())) <= room:
+                break
 
     def _page_place(self):
         """Страница инструментов: в широком окне три колонки, в узком — две, а «Регистр» и «Прописью» под ними в ряд."""
@@ -14477,6 +14563,33 @@ class ToolsPanel(QWidget):
         st["tools_take_selection"] = bool(on)
         settings_save(st)
 
+    def clear_inputs(self, everything=False):
+        """Стереть введённое: на открытой вкладке или (страница на весь экран) везде. Курсы не трогаются."""
+        key = None if (everything or self.tabs is None) else self.TABS[self.tabs.currentIndex()]
+        if key in (None, "currency"):
+            for ed, _out in self.conv.values():
+                ed.clear()
+            for ed in (self.pct_part, self.pct_whole):
+                ed.blockSignals(True)
+                ed.clear()
+                ed.blockSignals(False)
+            self._pct_auto = True
+            self._amount_target = None
+            self._recalc_currency()
+        if key in (None, "free"):
+            self.fx_amount.clear()
+        if key in (None, "case"):
+            self.case_in.clear()
+        if key in (None, "decline"):
+            self.decl_in.clear()
+        if key in (None, "words"):
+            self.words_in.clear()
+        if key in (None, "power"):
+            self.hp_in.clear()
+            self.kw_in.clear()
+        self._last_sel = self.win.tools_selected_text() if not self.page else ""   # то же выделение не вернётся само
+        self.flash("Очищено")
+
     def _tab_changed(self, *_):
         self._last_sel = ""                      # на новой вкладке то же выделение пригодится заново
 
@@ -14490,6 +14603,8 @@ class ToolsPanel(QWidget):
         if key == "currency" and is_num:
             ed = self._amount_target or self.conv["rub_eur"][0]
             ed.setText(text)
+        elif key == "free" and is_num:
+            self.fx_amount.setText(text)
         elif key == "case":
             self.case_in.setPlainText(text)
         elif key == "decline" and not is_num:
@@ -14625,6 +14740,163 @@ class ToolsPanel(QWidget):
         """Жёлтое и синее берутся из конвертеров RUB→BYN и EUR→BYN, пока их не трогали руками."""
         self._pct_auto = True
 
+    # ---------------------------------------------------------- Любые валюты
+    def _tab_free(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(4, 6, 4, 4)
+        v.setSpacing(7)
+        box = QGroupBox("Из любой валюты в любую")
+        g = QGridLayout(box)
+        g.setContentsMargins(10, 2, 10, 8)
+        g.setHorizontalSpacing(6)
+        g.setVerticalSpacing(4)
+        pair = settings_load().get("fx_pair") or ["USD", "RUB"]
+        codes = [c for c, _n, _s in TOOLS.CURRENCIES]
+        if not (isinstance(pair, (list, tuple)) and len(pair) == 2 and all(c in codes for c in pair)):
+            pair = ["USD", "RUB"]
+
+        def combo(cur):
+            c = QComboBox()
+            for code, name, _sign in TOOLS.CURRENCIES:
+                c.addItem(f"{code} — {name}", code)
+            c.setCurrentIndex(max(0, c.findData(cur)))
+            c.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            c.setMinimumContentsLength(5)
+            c.setMaxVisibleItems(20)
+            c.currentIndexChanged.connect(self._fx_pair_changed)
+            return c
+
+        for col, cap in ((0, "из валюты"), (2, "в валюту")):
+            lab = QLabel(cap)
+            lab.setObjectName("toolhint")
+            g.addWidget(lab, 0, col)
+        self.fx_from = combo(pair[0])
+        g.addWidget(self.fx_from, 1, 0)
+        self.btn_fx_swap = QToolButton()
+        self.btn_fx_swap.setObjectName("mini")
+        self.btn_fx_swap.setText("⇄")
+        self.btn_fx_swap.setToolTip("Поменять валюты местами")
+        self.btn_fx_swap.clicked.connect(self._fx_swap)
+        g.addWidget(self.btn_fx_swap, 1, 1)
+        self.fx_to = combo(pair[1])
+        g.addWidget(self.fx_to, 1, 2)
+        self.fx_amount = QLineEdit()
+        self.fx_amount.setPlaceholderText("сумма")
+        self.fx_amount.setToolTip("Сумма в первой валюте. Выделите число в документе — оно попадёт сюда")
+        self.fx_amount.textChanged.connect(self._fx_recalc)
+        g.addWidget(self.fx_amount, 2, 0, 1, 3)
+        rr = QHBoxLayout()
+        rr.setSpacing(5)
+        self.lbl_fx_one = QLabel("")
+        self.lbl_fx_one.setObjectName("toolhint")
+        rr.addWidget(self.lbl_fx_one)
+        self.fx_rate = QLineEdit()
+        self.fx_rate.setMinimumWidth(60)
+        self.fx_rate.setToolTip("Курс берётся сам из источника, выбранного в «Валютах».\n"
+                                "Можно вписать свой — считается по тому, что написано здесь")
+        self.fx_rate.textEdited.connect(self._fx_rate_typed)
+        self.fx_rate.textChanged.connect(self._fx_recalc)
+        rr.addWidget(self.fx_rate, 1)
+        self.btn_fx = QToolButton()
+        self.btn_fx.setObjectName("mini")
+        self.btn_fx.setIconSize(QSize(16, 16))
+        self.btn_fx.setToolTip("Обновить курс этой пары")
+        self.btn_fx.clicked.connect(lambda: self._fx_load(force=True))
+        rr.addWidget(self.btn_fx)
+        g.addLayout(rr, 3, 0, 1, 3)
+        self.fx_out = CopyLine(placeholder="результат")
+        g.addWidget(self.fx_out, 4, 0, 1, 3)
+        self.lbl_fx = QLabel("")
+        self.lbl_fx.setObjectName("toolhint")
+        self.lbl_fx.setWordWrap(True)
+        self.lbl_fx.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        g.addWidget(self.lbl_fx, 5, 0, 1, 3)
+        g.setColumnStretch(0, 1)
+        g.setColumnStretch(2, 1)
+        v.addWidget(box)
+        v.addStretch(1)
+        self._fx_thread, self._fx_auto, self._fx_info = None, True, ""
+        self._fx_caption()
+        return w
+
+    def _fx_pair(self):
+        return self.fx_from.currentData(), self.fx_to.currentData()
+
+    def _fx_caption(self):
+        a, b = self._fx_pair()
+        self.lbl_fx_one.setText(f"1 {a} =")
+        self.fx_rate.setPlaceholderText(f"курс, {b}")
+
+    def _fx_pair_changed(self, *_):
+        if not hasattr(self, "lbl_fx"):
+            return
+        a, b = self._fx_pair()
+        st = settings_load()
+        if st.get("fx_pair") != [a, b]:
+            st["fx_pair"] = [a, b]
+            settings_save(st)
+        self._fx_caption()
+        self._fx_auto, self._fx_info = True, ""
+        self.fx_rate.clear()
+        if getattr(self, "_rates_asked", False):      # панель уже показывали — курс новой пары берётся сразу
+            self._fx_load()
+
+    def _fx_swap(self):
+        a, b = self.fx_from.currentIndex(), self.fx_to.currentIndex()
+        for c, i in ((self.fx_from, b), (self.fx_to, a)):
+            c.blockSignals(True)
+            c.setCurrentIndex(i)
+            c.blockSignals(False)
+        self._fx_pair_changed()
+
+    def _fx_rate_typed(self, *_):
+        self._fx_auto, self._fx_info = False, "курс вписан вручную"
+        self._fx_recalc()
+
+    def _fx_load(self, force=False):
+        if not hasattr(self, "lbl_fx"):
+            return
+        if self._fx_thread is not None and self._fx_thread.isRunning():
+            self._fx_again = True
+            return
+        if force:
+            self._fx_auto = True
+        a, b = self._fx_pair()
+        self.btn_fx.setEnabled(False)
+        self.lbl_fx.setText("загружаю курс…")
+        d = self.date.date()
+        import datetime
+        self._fx_again = False
+        self._fx_thread = FxThread(a, b, datetime.date(d.year(), d.month(), d.day()), self.cmb_src.currentData(), self)
+        self._fx_thread.done.connect(self._fx_done)
+        self._fx_thread.start()
+
+    def _fx_done(self, res, err, pair):
+        self.btn_fx.setEnabled(True)
+        if pair != "/".join(self._fx_pair()) or getattr(self, "_fx_again", False):   # пока шёл запрос, пару сменили
+            QTimer.singleShot(0, self._fx_load)
+            return
+        if res is None:
+            self._fx_info = "не получилось взять курс — впишите вручную"
+            self.lbl_fx.setToolTip(err)
+        elif self._fx_auto:
+            self.fx_rate.blockSignals(True)
+            self.fx_rate.setText(TOOLS.fmt_rate(res["rate"]))
+            self.fx_rate.blockSignals(False)
+            self._fx_info = ", ".join(x for x in (res.get("source"), res.get("date")) if x)
+            self.lbl_fx.setToolTip("")
+        self._fx_recalc()
+
+    def _fx_recalc(self, *_):
+        if not hasattr(self, "lbl_fx"):
+            return
+        a, b = self._fx_pair()
+        out = TOOLS.convert(self.fx_amount.text(), self.fx_rate.text()) if TOOLS._num(self.fx_rate.text()) else ""
+        self.fx_out.set_text(out)
+        head = f"{self.fx_amount.text().strip()} {a} = {out} {b}" if out else ""
+        self.lbl_fx.setText(" · ".join(x for x in (head, self._fx_info) if x))
+
     def _src_changed(self, *_):
         nb = self.cmb_src.currentData() == "nbrb"
         self.date.setVisible(nb)                    # Google показывает только сегодняшний курс
@@ -14633,6 +14905,8 @@ class ToolsPanel(QWidget):
         if st.get("rates_source", "nbrb") != self.cmb_src.currentData():
             st["rates_source"] = self.cmb_src.currentData()
             settings_save(st)
+            if hasattr(self, "lbl_fx") and getattr(self, "_rates_asked", False):   # другой источник — курс пары заново
+                self._fx_load(force=True)
 
     def load_rates(self):
         if self._rates_thread is not None and self._rates_thread.isRunning():
@@ -15182,6 +15456,14 @@ class ToolsPage(QDialog):
         note = QLabel("всё на одном экране")
         note.setObjectName("hint")
         head.addWidget(note, 1)
+        self.b_clear = QPushButton(" Очистить")
+        self.b_clear.setIcon(draw_icon("trash", win._icon_color()))
+        self.b_clear.setIconSize(QSize(15, 15))
+        self.b_clear.setCursor(Qt.PointingHandCursor)
+        self.b_clear.setToolTip("Стереть всё введённое во всех инструментах. Курсы валют остаются.")
+        self.b_clear.clicked.connect(lambda *_: self.panel.clear_inputs(everything=True))
+        win._themed_buttons.append((self.b_clear, "trash", False))
+        head.addWidget(self.b_clear)
         root.addLayout(head)
         self.panel = ToolsPanel(win, page=True)
         root.addWidget(self.panel, 1)
@@ -16097,9 +16379,27 @@ class CalcPage(QDialog):
         ttl = QLabel("РАСЧЁТ ТАМОЖЕННЫХ ПЛАТЕЖЕЙ")
         ttl.setObjectName("paneltitle")
         head.addWidget(ttl)
-        note = QLabel("предварительный — точную сумму определяет таможня")
+        note = QLabel("предварительный")
+        note.setToolTip("Расчёт предварительный — точную сумму определяет таможня")
         note.setObjectName("hint")
         head.addWidget(note, 1)
+        self.b_take = QPushButton(" Из карточки")
+        self.b_take.setIcon(draw_icon("refresh", win._icon_color()))
+        self.b_take.setIconSize(QSize(15, 15))
+        self.b_take.setCursor(Qt.PointingHandCursor)
+        self.b_take.setToolTip("Взять из карточки клиента открытой папки: объём двигателя, год выпуска,\n"
+                               "стоимость автомобиля и сумму за таможню. Встают поверх вписанного.")
+        self.b_take.clicked.connect(lambda *_: self.take())
+        win._themed_buttons.append((self.b_take, "refresh", False))
+        head.addWidget(self.b_take)
+        self.btn_reset = QPushButton(" Очистить")
+        self.btn_reset.setIcon(draw_icon("trash", win._icon_color()))
+        self.btn_reset.setIconSize(QSize(15, 15))
+        self.btn_reset.setCursor(Qt.PointingHandCursor)
+        self.btn_reset.setToolTip("Стереть данные автомобиля и суммы. Курсы и сбор остаются.")
+        self.btn_reset.clicked.connect(lambda *_: self.reset(say=True))
+        win._themed_buttons.append((self.btn_reset, "trash", False))
+        head.addWidget(self.btn_reset)
         b_inst = QPushButton(" Рассрочка")
         b_inst.setIcon(draw_icon("datalist", win._icon_color()))
         b_inst.setIconSize(QSize(15, 15))
@@ -16113,6 +16413,12 @@ class CalcPage(QDialog):
         body.setSpacing(14)
         left = QVBoxLayout()
         left.setSpacing(10)
+        self._dir = None
+        self._quiet = False
+        self._rate_timer = QTimer(self)
+        self._rate_timer.setSingleShot(True)
+        self._rate_timer.setInterval(700)
+        self._rate_timer.timeout.connect(self._rates_auto)
 
         def money_edit(ph):
             e = QLineEdit()
@@ -16136,6 +16442,12 @@ class CalcPage(QDialog):
         f.addRow("Дата выпуска:", self.d_made)
         self.ed_volume = money_edit("1968")
         f.addRow("Объём двигателя, см³:", self.ed_volume)
+        self.lbl_made = QLabel("")
+        self.lbl_made.setObjectName("hint")
+        self.lbl_made.setWordWrap(True)
+        self.lbl_made.hide()
+        f.addRow(self.lbl_made)
+        self.d_made.dateChanged.connect(self._made_typed)
         left.addWidget(box)
 
         box = QGroupBox("Суммы в российских рублях")
@@ -16155,9 +16467,11 @@ class CalcPage(QDialog):
         g.addWidget(QLabel("Дата расчёта:"), 0, 0)
         self.d_on = date_edit(QDate.currentDate())
         self.d_on.setMinimumWidth(118)
+        self.d_on.dateChanged.connect(lambda *_: self._rate_timer.start())      # другая дата — курс на неё берётся сам
         g.addWidget(self.d_on, 0, 1)
         self.btn_rates = QPushButton("Взять курс")
-        self.btn_rates.setToolTip("Официальный курс Нацбанка РБ на дату расчёта (запрос на сайт nbrb.by)")
+        self.btn_rates.setToolTip("Официальный курс Нацбанка РБ на дату расчёта (запрос на сайт nbrb.by).\n"
+                                  "Берётся и сам: при открытии расчёта и при смене даты.")
         self.btn_rates.clicked.connect(self.load_rates)
         g.addWidget(self.btn_rates, 0, 2)
         g.addWidget(QLabel("1 EUR, Br:"), 1, 0)
@@ -16216,6 +16530,13 @@ class CalcPage(QDialog):
         self.lbl_check.setWordWrap(True)
         self.lbl_check.setTextFormat(Qt.PlainText)
         right.addWidget(self.lbl_check)
+        self.lbl_tariff = QLabel("")
+        self.lbl_tariff.setObjectName("hint")
+        self.lbl_tariff.setWordWrap(True)
+        self.lbl_tariff.setTextFormat(Qt.RichText)
+        self.lbl_tariff.setToolTip("Единые ставки ЕАЭС для легковых автомобилей, ввозимых для личного пользования.\n"
+                                   "Нужная строка выбирается сама — по возрасту, объёму двигателя и стоимости.")
+        right.addWidget(self.lbl_tariff)
         row = QHBoxLayout()
         self.btn_copy = QPushButton("Скопировать весь расчёт")
         self.btn_copy.setObjectName("accent")
@@ -16224,9 +16545,6 @@ class CalcPage(QDialog):
         self.btn_copy.setToolTip("Весь расчёт текстом — вставить в сообщение клиенту или в заметки")
         self.btn_copy.clicked.connect(lambda: self._copy(CUSTOMS.summary(self.res, self.d_on.date().toString("dd.MM.yyyy"))))
         row.addWidget(self.btn_copy)
-        self.btn_reset = QPushButton("Очистить")
-        self.btn_reset.clicked.connect(self.reset)
-        row.addWidget(self.btn_reset)
         row.addStretch(1)
         right.addLayout(row)
         right.addStretch(1)
@@ -16242,15 +16560,144 @@ class CalcPage(QDialog):
         col = self.win._icon_color()
         for _e, b in self.out.values():
             b.setIcon(draw_icon("copy", col))
+        cur = self.win.current_dir() if hasattr(self.win, "_dirs") else ""
+        folder = os.path.normcase(os.path.abspath(cur)) if cur else ""
+        if self._dir != folder:                          # другая папка — другой автомобиль: данные из её карточки
+            first = self._dir is None
+            self._dir = folder
+            self.take(auto=True, wipe=not first)
+        QTimer.singleShot(150, self._rates_auto)
 
     def _copy(self, text):
         if text:
             QApplication.clipboard().setText(text)
             self.win.show_toast("✔  Скопировано", 1500)
 
-    def reset(self):
+    def reset(self, say=False):
+        """Чистый лист: автомобиль и суммы стираются; курсы и сбор остаются."""
         for e in (self.ed_volume, self.ed_price, self.ed_paid):
             e.clear()
+        self._quiet = True
+        self.d_made.setDate(QDate.currentDate().addYears(-4))
+        self._quiet = False
+        self._made_note("")
+        self.recalc()
+        if say:
+            self.win.show_toast("Расчёт таможенных платежей очищен", 2200)
+
+    def _made_note(self, text):
+        self.lbl_made.setText(text)
+        self.lbl_made.setVisible(bool(text))
+
+    def _made_typed(self, *_):
+        if not self._quiet:                              # дату поправили руками — пометка «по году из карточки» больше не нужна
+            self._made_note("")
+
+    @staticmethod
+    def card_car(card, on_date):
+        """Что из карточки клиента годится для расчёта: (объём см³, дата выпуска, пометка к дате, стоимость, уплачено)."""
+        vol = ""
+        ev = str(card.get("engine_volume") or "").replace("\u00a0", " ")
+        m = re.search(r"(\d[\d ]{2,6})\s*(?:см|cm|куб|cc)", ev, re.I)
+        if m:
+            vol = m.group(1).replace(" ", "")
+        elif re.fullmatch(r"\s*\d{3,4}\s*", ev):
+            vol = ev.strip()
+        made, note = None, ""
+        y = str(card.get("year") or "").strip()
+        m = re.search(r"(\d{1,2})[./](\d{1,2})[./](\d{4})", y)
+        try:
+            if m:
+                made = datetime.date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+            else:
+                m = re.search(r"(\d{1,2})[./-](\d{4})", y)
+                if m and 1 <= int(m.group(1)) <= 12:
+                    made = datetime.date(int(m.group(2)), int(m.group(1)), 1)
+                    last = (made.replace(day=28) + datetime.timedelta(days=4)).replace(day=1) - datetime.timedelta(days=1)
+                    span, what = (made, last), "месяц и год"
+                else:
+                    m = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", y)
+                    if m:
+                        made = datetime.date(int(m.group(1)), 1, 1)
+                        span, what = (made, datetime.date(made.year, 12, 31)), "только год"
+                if made is not None and not re.search(r"\d{1,2}[./]\d{1,2}[./]\d{4}", y):
+                    cats = {CUSTOMS.age_of(d, on_date)[0] for d in span if d <= on_date}
+                    note = (f"В карточке {what} выпуска — поставлено {made.strftime('%d.%m.%Y')}."
+                            + (" Уточните точную дату: от неё здесь зависит ставка." if len(cats) > 1
+                               else " На ставку точный день здесь не влияет."))
+        except ValueError:
+            made, note = None, ""
+        num = lambda k: (lambda v: "" if v is None else TOOLS.fmt_plain(v[0] + v[1] / 100.0, 2 if v[1] else 0))(
+            SW.parse_number(str(card.get(k) or "")))
+        return vol, made, note, num("sum_car"), num("sum_customs")
+
+    def take(self, auto=False, wipe=True):
+        """Данные автомобиля из карточки клиента открытой папки — поверх вписанного. Сколько полей взято."""
+        folder = self.win.current_dir() if hasattr(self.win, "_dirs") else ""
+        try:
+            card = (SW.card_load(folder, fallback=False) or {}) if folder and os.path.isdir(folder) else {}
+        except Exception:
+            card = {}
+        on = datetime.date(self.d_on.date().year(), self.d_on.date().month(), self.d_on.date().day())
+        vol, made, note, price, paid = self.card_car(card, on)
+        got = sum(1 for x in (vol, made, price, paid) if x)
+        if not got:
+            if auto and wipe:
+                self.reset()                             # в новой папке данных нет — чужие не остаются
+            elif not auto:
+                self.win.show_toast("В карточке клиента этой папки нет данных автомобиля" if card
+                                    else "В открытой папке нет карточки клиента", 3800)
+            return 0
+        self.reset()
+        self.ed_volume.setText(vol)
+        self.ed_price.setText(price)
+        self.ed_paid.setText(paid)
+        if made is not None:
+            self._quiet = True
+            self.d_made.setDate(QDate(made.year, made.month, made.day))
+            self._quiet = False
+        self._made_note(note)
+        self.recalc()
+        who = SW.derive(card).get("fio_short") or card.get("fio") or os.path.basename(folder.rstrip("\\/"))
+        self.win.show_toast(f"✔  Данные автомобиля взяты из карточки клиента: {who}", 3800)
+        return got
+
+    def _rates_auto(self):
+        """Курс на дату расчёта берётся сам, если его ещё нет или он от другой даты."""
+        st = settings_load()
+        if not st.get("rates_auto", True):
+            return
+        d = self.d_on.date().toString("dd.MM.yyyy")
+        have = st.get("calc_rates") or {}
+        if have.get("date") == d and self.ed_eur.text().strip() and self.ed_rub.text().strip():
+            return
+        self.load_rates()
+
+    def _tariff(self, cat, vol, price_eur):
+        """Таблица ставок для возраста автомобиля; нужная строка выделена."""
+        if not cat:
+            return ""
+        nz = lambda x: f"{Decimal(str(x)).normalize():f}".replace(".", ",")
+        sp = lambda n: f"{n:,}".replace(",", "\u00a0")
+        rows, hit = [], None
+        if cat == "under3":
+            prev = 0
+            for i, (lim, pct, floor) in enumerate(CUSTOMS.RATES_UNDER_3):
+                cap = f"до {sp(lim)} €" if lim else f"свыше {sp(prev)} €"
+                rows.append(f"{cap} — {nz(pct)} % от стоимости, но не менее {nz(floor)} € за 1 см³")
+                if hit is None and price_eur is not None and (lim is None or price_eur <= lim):
+                    hit = i
+                prev = lim or prev
+        else:
+            prev = 0
+            for i, (lim, rate) in enumerate(CUSTOMS.RATES_3_5 if cat == "3to5" else CUSTOMS.RATES_OVER_5):
+                cap = f"до {sp(lim)} см³" if lim else f"свыше {sp(prev)} см³"
+                rows.append(f"{cap} — {nz(rate)} € за 1 см³")
+                if hit is None and vol and (lim is None or vol <= lim):
+                    hit = i
+                prev = lim or prev
+        body = "<br>".join(f"<b>▸ {r}</b>" if i == hit else f"&nbsp;&nbsp;&nbsp;{r}" for i, r in enumerate(rows))
+        return f"Ставки пошлины, автомобиль {CUSTOMS.AGE_TITLES[cat]}:<br>{body}"
 
     def load_rates(self):
         if self._thread is not None and self._thread.isRunning():
@@ -16258,14 +16705,19 @@ class CalcPage(QDialog):
         self.btn_rates.setEnabled(False)
         self.lbl_rates.setText("загружаю…")
         d = self.d_on.date()
+        self._rates_for = d.toString("dd.MM.yyyy")
         self._thread = RatesThread(datetime.date(d.year(), d.month(), d.day()), "nbrb", self)
         self._thread.done.connect(self._rates_done)
         self._thread.start()
 
     def _rates_done(self, rates, err):
         self.btn_rates.setEnabled(True)
+        asked = getattr(self, "_rates_for", "")
         if rates is None:
-            self.lbl_rates.setText("не получилось взять курс — впишите вручную")
+            old = (settings_load().get("calc_rates") or {}).get("date") or ""
+            stale = bool(self.ed_eur.text().strip() and old and old != asked)
+            self.lbl_rates.setText(f"не получилось взять курс на {asked} — в полях остался курс от {old}, проверьте его"
+                                   if stale else "не получилось взять курс — впишите вручную")
             self.lbl_rates.setToolTip(err)
             return
         self.ed_eur.setText(TOOLS.fmt_plain(rates["eur_byn"], 4))
@@ -16273,7 +16725,7 @@ class CalcPage(QDialog):
         self.lbl_rates.setText(f"{rates['source']}, {rates['date']}")
         self.lbl_rates.setToolTip("")
         st = settings_load()
-        st["calc_rates"] = {"eur": self.ed_eur.text(), "rub": self.ed_rub.text()}
+        st["calc_rates"] = {"eur": self.ed_eur.text(), "rub": self.ed_rub.text(), "date": asked}
         settings_save(st)
 
     def recalc(self, *_):
@@ -16288,6 +16740,15 @@ class CalcPage(QDialog):
         vals = {k: "" for k in self.out}
         if cat:
             vals["age"] = f"{CUSTOMS.age_text(years, months)} — {CUSTOMS.AGE_TITLES[cat]}"
+        v_ = CUSTOMS._d(self.ed_volume.text())
+        p_ = None                                        # стоимость в евро — и без полного расчёта, для таблицы ставок
+        try:
+            pr, eu, rb = CUSTOMS._d(self.ed_price.text()), CUSTOMS._d(self.ed_eur.text()), CUSTOMS._d(self.ed_rub.text())
+            if pr and eu and rb and pr > 0 and eu > 0 and rb > 0:
+                p_ = CUSTOMS.r2(pr * rb / Decimal(100) / eu)
+        except Exception:
+            p_ = None
+        self.lbl_tariff.setText(self._tariff(cat, int(v_) if v_ is not None and v_ > 0 else 0, p_))
         if not r["error"]:
             vals["rate"] = r["rate_text"]
             for k in ("price_eur", "price_byn", "duty_eur", "duty_byn", "duty_rub", "fee_byn", "total_byn", "total_rub"):
