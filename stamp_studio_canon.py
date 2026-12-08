@@ -608,7 +608,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.22.26"
+APP_VERSION = "6.22.27"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon
 APP_TITLE = "Stamp Studio" + (" Canon" if EDITION == "canon" else "")
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
@@ -22053,9 +22053,35 @@ class MainWindow(QMainWindow):
             return
         if same:
             self._after_saved_in_place()
+        elif self._doc_unnamed():
+            self._adopt_saved(path, dlg.compress_choice())
         self.refresh_files()
         QMessageBox.information(self, "Готово",
                                 f"Сохранено ({human_size(len(data))}):\n{path}")
+
+    def _doc_unnamed(self):
+        """Документ ещё не файл: только что со сканера или собран из картинок."""
+        p = str(self.doc_path or "")
+        return not p or p == "скан" or p.endswith(" (из изображений)")
+
+    def _adopt_saved(self, path, comp=None):
+        """Скан сохранили под именем — дальше это и есть открытый файл: «Сохранить» пишет в него, имя второй раз не спрашивается."""
+        try:
+            doc = open_pdf_free(path)
+        except Exception:
+            return
+        cur = max(0, self.page_list.currentRow())
+        try:
+            self.doc.close()
+        except Exception:
+            pass
+        self._set_document(doc, path)
+        if comp and comp.get("mode") and comp.get("mode") != "none":
+            self.compress_profile = dict(comp)
+        cur = min(cur, doc.page_count - 1)
+        if cur > 0:
+            self.page_list.setCurrentRow(cur)
+            self.show_page(cur)
 
     def export_pngs(self):
         if self.doc is None:
