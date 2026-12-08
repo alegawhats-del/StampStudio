@@ -609,7 +609,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.23.1"
+APP_VERSION = "6.23.2"
 EDITION = "main"                 # main — основная, canon — для сканеров Canon
 APP_TITLE = "Stamp Studio" + (" Canon" if EDITION == "canon" else "")
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
@@ -892,11 +892,13 @@ def tpl_backup(path):
     return out
 
 
-TPL_FIXES = 1                                        # номер набора правок; новый набор — число больше
-_INCORP = "Республика Беларусь, Фрунзенский район, г. Минск, ул. Бельского, 4, пом. 1Н"
+TPL_FIXES = 2                                        # номер набора правок; новый набор — число больше
+_INCORP = "220121, Республика Беларусь, Фрунзенский район, г. Минск, ул. Бельского, 4, пом. 1Н"
 TPL_FIX_RULES = (
     (re.compile(r"(?:Республика Беларусь,\s*)?(?:г\.\s*)?Минск, ул\. Одоевского,? 115\s?А,? (?:помещение|пом\.) 256"), _INCORP),
     (re.compile(r"Республика Беларусь, г\. Минск, ул\. Бельского, д\. 4, пом\. 1Н"), _INCORP),
+    (re.compile(r"(?<!220121, )Республика Беларусь, Фрунзенский район, г\. Минск, ул\. Бельского, 4, пом\. 1Н"), _INCORP),
+    (re.compile(r"220121, (?:Республика Беларусь, )?Фрунзенский район, г\. Минск, ул\. Бельского, 4(?!, пом)"), _INCORP),
     (re.compile(r"ул\. Сторожевская, (?:д\. )?8(?![\d/])(?!, ком)"), "ул. Сторожевская, д. 8, ком. 105/3"),
     (re.compile(r"Minsk, ul\. Storozhevskaya 8(?!\d)(?!, Raum)"), "Minsk, ul. Storozhevskaya 8, Raum 105/3"),
 )
