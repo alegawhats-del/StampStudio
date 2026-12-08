@@ -608,7 +608,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.22.27"
+APP_VERSION = "6.22.28"
 EDITION = "main"                 # main — основная, canon — для сканеров Canon
 APP_TITLE = "Stamp Studio" + (" Canon" if EDITION == "canon" else "")
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
@@ -22156,6 +22156,7 @@ class MainWindow(QMainWindow):
         doc = None
         label = ""
         from_disk = False
+        src_dir = ""
         if self.doc is not None:
             ans = QMessageBox.question(
                 self, "Метаданные",
@@ -22167,8 +22168,9 @@ class MainWindow(QMainWindow):
             if ans == QMessageBox.Yes:
                 doc = self.doc
                 label = os.path.basename(str(self.doc_path))
+                src_dir = os.path.dirname(str(self.doc_path or ""))
         if doc is None:
-            path, _ = QFileDialog.getOpenFileName(self, "Выбрать PDF", "", "PDF (*.pdf)")
+            path, _ = QFileDialog.getOpenFileName(self, "Выбрать PDF", self.current_dir() or "", "PDF (*.pdf)")
             if not path:
                 return
             try:
@@ -22177,6 +22179,7 @@ class MainWindow(QMainWindow):
                 QMessageBox.critical(self, "Ошибка", f"Не удалось открыть PDF:\n{e}")
                 return
             label = os.path.basename(path)
+            src_dir = os.path.dirname(path)
             from_disk = True
 
         meta = dict(doc.metadata or {})
@@ -22188,8 +22191,12 @@ class MainWindow(QMainWindow):
             return
 
         base = os.path.splitext(label)[0]
-        out_path, _ = QFileDialog.getSaveFileName(
-            self, "Сохранить очищенный PDF", f"{base}_без_метаданных.pdf", "PDF (*.pdf)")
+        for tail in (" (из изображений)", " (из Word)"):
+            base = base.replace(tail, "")
+        if not os.path.isdir(src_dir):                    # скан без файла — папка, открытая в программе
+            src_dir = self.current_dir() or ""
+        out_path, _ = QFileDialog.getSaveFileName(          # сразу в папке исходного файла
+            self, "Сохранить очищенный PDF", os.path.join(src_dir, f"{base}_без_метаданных.pdf"), "PDF (*.pdf)")
         if not out_path:
             if from_disk:
                 doc.close()
@@ -22211,6 +22218,7 @@ class MainWindow(QMainWindow):
         finally:
             if from_disk:
                 doc.close()
+        self.refresh_files()
         QMessageBox.information(self, "Готово",
                                 f"Метаданные удалены.\nСохранено:\n{out_path}")
 
