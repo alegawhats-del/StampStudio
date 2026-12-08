@@ -301,6 +301,7 @@ def initials(fio):
 # ----------------------------------------------------------------------------- шаблоны поиска
 RE_DATE = re.compile(r"«\s*[_0]{1,4}\s*»\s*[_]{2,}(?:\s*(\d{4}))?(?:\s*(г\.|года|год))?")
 RE_SUM = re.compile(r"(?<![\d,.])(\d[\d  ]*?)(,\d{2})?\s*\(\s*([^()\d]{0,160}?)\s*\)")
+RE_NOT_MONEY = re.compile(r"\s*банковск", re.I)
 RE_SUM_UNIT = re.compile(r"\s*(?:(?:российск\w*|белорусск\w*)\s+)?руб\w*\.?(?:\s*\d{2}\s*коп\w*\.?)?\s*", re.I)
 RE_BLANK = re.compile(r"_{3,}")
 RE_CITY = re.compile(r"пригон\w*\s+транспортного\s+средства\s+в\s+г\.\s*([А-ЯЁ][А-ЯЁа-яё\- ]{1,40}?),\s*Российск")
@@ -468,6 +469,8 @@ class WordDoc:
                     continue
                 if not blank and number_words(int(digits)).lower() != re.sub(r"\s+", " ", words.strip().lower()):
                     continue                           # в скобках не это число прописью — не трогаем
+                if not blank and not m.group(2) and RE_NOT_MONEY.match(text[m.end():]):
+                    continue                           # «2 (два) банковских дня» — срок, не деньги
                 zero = set(digits) <= {"0"}
                 ctx = self._cell_ctx(p)[0]
                 label = self._snip(text, m.start(), m.end(), "sum")

@@ -609,7 +609,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.23.0"
+APP_VERSION = "6.23.1"
 EDITION = "main"                 # main — основная, canon — для сканеров Canon
 APP_TITLE = "Stamp Studio" + (" Canon" if EDITION == "canon" else "")
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
@@ -932,7 +932,7 @@ def tpl_fix_file(path, backup=True) -> int:
         return 0
 
 
-TPL_SAME = 3                                         # номер сверки с готовыми шаблонами; новая вёрстка — число больше
+TPL_SAME = 4                                         # номер сверки с готовыми шаблонами; новая вёрстка — число больше
 
 
 def _tpl_plain(path) -> str:
@@ -950,11 +950,14 @@ def tpl_same_text(force=False) -> int:
     n = 0
     try:
         import base64
+        import hashlib
         import stamp_tpl_kit as _kit
-        fresh = []
+        fresh, was = [], {}
         tmp_dir = tempfile.mkdtemp(prefix="ss_tpl_")
         for k, (_name, chunks) in enumerate(_kit.TEMPLATES):
             data = base64.b64decode("".join(chunks))
+            for sha in _kit.OLD.get(_name, ()):            # прежние версии этого шаблона, какими их выдавала программа
+                was[sha] = data
             f = os.path.join(tmp_dir, f"{k}.docx")
             with open(f, "wb") as fh:
                 fh.write(data)
@@ -970,8 +973,10 @@ def tpl_same_text(force=False) -> int:
                 have = fh.read()
             if any(have == data for _t, data in fresh):
                 continue
-            plain = _tpl_plain(path)
-            data = next((d for t, d in fresh if t == plain and len(t) > 500), None)
+            data = was.get(hashlib.sha1(have).hexdigest())  # файл байт в байт прежняя версия из программы, только имя своё
+            if data is None:
+                plain = _tpl_plain(path)
+                data = next((d for t, d in fresh if t == plain and len(t) > 500), None)
             if data is None:
                 continue
             tpl_backup(path)
