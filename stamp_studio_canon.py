@@ -609,7 +609,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.23.2"
+APP_VERSION = "6.23.3"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon
 APP_TITLE = "Stamp Studio" + (" Canon" if EDITION == "canon" else "")
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
@@ -3026,6 +3026,28 @@ class ScanDialog(QDialog):
         self.combo_mode.addItem("Оттенки серого", "Gray")
         row2.addWidget(self.combo_mode, 1)
         lay.addLayout(row2)
+
+        # открыт документ — скан добавляется в него страницами; куда именно, выбирается здесь
+        self.combo_where = None
+        doc = getattr(parent, "doc", None)
+        if doc is not None:
+            cur = max(0, parent.page_list.currentRow()) + 1
+            name = os.path.basename(str(getattr(parent, "doc_path", "") or "")) or "документ"
+            row3 = QHBoxLayout()
+            row3.addWidget(QLabel("Куда добавить:"))
+            self.combo_where = QComboBox()
+            self.combo_where.addItem("в конец документа", "end")
+            self.combo_where.addItem(f"после текущей страницы ({cur})", "after")
+            self.combo_where.addItem(f"перед текущей страницей ({cur})", "before")
+            self.combo_where.setCurrentIndex(max(0, self.combo_where.findData(settings_load().get("scan_where", "end"))))
+            self.combo_where.setToolTip("Отсканированные листы встанут страницами в открытый документ.\n"
+                                        "Несколько листов подряд идут друг за другом, по порядку сканирования.")
+            row3.addWidget(self.combo_where, 1)
+            lay.addLayout(row3)
+            self.lbl_where = QLabel(f"Страницы добавятся в открытый документ: {name} (сейчас страниц: {doc.page_count}).")
+            self.lbl_where.setObjectName("hint")
+            self.lbl_where.setWordWrap(True)
+            lay.addWidget(self.lbl_where)
 
         self.chk_dialog = QCheckBox("сканировать через штатное окно Windows")
         self.chk_dialog.setToolTip(
@@ -22214,6 +22236,12 @@ class MainWindow(QMainWindow):
         self._scan_use_dialog = dlg.chk_dialog.isChecked()
         s = settings_load()
         s["scan_via_dialog"] = self._scan_use_dialog
+        self._scan_at = -1                               # куда встанет следующий скан: -1 — в конец
+        if dlg.combo_where is not None and self.doc is not None:
+            where = dlg.combo_where.currentData()
+            s["scan_where"] = where
+            cur = max(0, self.page_list.currentRow())
+            self._scan_at = {"after": cur + 1, "before": cur}.get(where, -1)
         settings_save(s)
         self._run_scan()
 
@@ -22278,10 +22306,12 @@ class MainWindow(QMainWindow):
                                  f"Скан получен, но не удалось добавить страницу:\n{e}")
             return
         QApplication.processEvents()
+        pos = getattr(self, "_scan_last", None)
         again = QMessageBox.question(
             self, "Готово",
-            f"Страница добавлена (всего страниц: {self.doc.page_count}).\n"
-            "Сканировать ещё одну?")
+            (f"Страница добавлена — она {pos + 1}-я из {self.doc.page_count}.\n" if pos is not None
+             else f"Страница добавлена (всего страниц: {self.doc.page_count}).\n")
+            + "Сканировать ещё одну?")
         if again == QMessageBox.Yes:
             self._run_scan()
         else:
@@ -22316,11 +22346,23 @@ class MainWindow(QMainWindow):
             page = doc.new_page(width=w_pt, height=h_pt)
             page.insert_image(page.rect, stream=png)
             self._set_document(doc, "скан")
+            self._scan_last = 0
         else:
-            page = self.doc.new_page(width=w_pt, height=h_pt)
+            at = getattr(self, "_scan_at", -1)
+            if at is None or at < 0 or at >= self.doc.page_count:
+                at = self.doc.page_count                 # в конец
+                page = self.doc.new_page(width=w_pt, height=h_pt)
+            else:
+                page = self.doc.new_page(pno=at, width=w_pt, height=h_pt)
+                for st in self.stamps:                   # печати на страницах ниже едут вместе со своими страницами
+                    if st.page_index >= at:
+                        st.page_index += 1
             page.insert_image(page.rect, stream=png)
-            self.refresh_page_list(self.doc.page_count - 1)
-            self.show_page(self.doc.page_count - 1)
+            if getattr(self, "_scan_at", -1) is not None and getattr(self, "_scan_at", -1) >= 0:
+                self._scan_at = at + 1                   # следующий лист — сразу за этим
+            self._scan_last = at
+            self.refresh_page_list(at)
+            self.show_page(at)
         try:
             os.remove(img_path)
         except OSError:
