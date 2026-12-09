@@ -610,7 +610,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.25.0"
+APP_VERSION = "6.25.1"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon
 APP_TITLE = "Stamp Studio" + (" Canon" if EDITION == "canon" else "")
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
@@ -12565,24 +12565,56 @@ def act_pl_ensure() -> bool:
     return all(os.path.isfile(act_pl_path(k)) for k in ACTPL.KIT_FILES)
 
 
-ACT_FORMS = (("de", "Германия — Kreuzberg (схема ЛКП)"), ("pl", "Польша — DKS Serwis (крестики)"))
+ACT_FORMS = (("de", "Германия", "Немецкий акт (Kreuzberg): замеры ЛКП на схеме кузова"),
+             ("pl", "Польша", "Польский акт (DKS Serwis): параметры и комплектация отмечаются крестиками"))
 
 
-def act_form_sync(combo, form):
-    combo.blockSignals(True)
-    combo.setCurrentIndex(max(0, combo.findData(form)))
-    combo.blockSignals(False)
+class ActFormSwitch(QWidget):
+    """Переключатель бланка акта: две кнопки рядом — Германия и Польша. У каждого бланка своя страница заполнения."""
+
+    def __init__(self, win, form):
+        super().__init__()
+        self.win = win
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        self.btn = {}
+        for k, text, tip in ACT_FORMS:
+            b = QPushButton(text)
+            b.setObjectName("seg")
+            b.setCheckable(True)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _c=False, k=k: self._pick(k))
+            b.setMinimumWidth(150)
+            lay.addWidget(b)
+            self.btn[k] = b
+        lay.addStretch(1)
+        self._form = form
+        self.set(form)
+
+    def currentData(self):
+        return self._form
+
+    def set(self, form):
+        """Показать, какой бланк на этой странице, — без переключения."""
+        self._form = form
+        for k, b in self.btn.items():
+            b.setChecked(k == form)
+
+    def _pick(self, form):
+        mine = self._form
+        self.set(mine)                           # эта страница остаётся своей; откроется страница другого бланка
+        if form != mine:
+            self.win.act_form_switch(form)
+
+
+def act_form_sync(switch, form):
+    switch.set(form)
 
 
 def act_form_combo(win, form):
-    """Переключатель бланка акта: немецкий или польский — у каждого своя страница заполнения."""
-    c = QComboBox()
-    for k, t in ACT_FORMS:
-        c.addItem(t, k)
-    c.setToolTip("Какой акт заполняем. У польского бланка своя форма: параметры и комплектация отмечаются крестиками.")
-    act_form_sync(c, form)
-    c.currentIndexChanged.connect(lambda *_: win.act_form_switch(c.currentData()))
-    return c
+    return ActFormSwitch(win, form)
 
 
 def act_doc_name(name: str) -> bool:
