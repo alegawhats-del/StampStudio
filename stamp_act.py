@@ -396,10 +396,185 @@ def _fill_tires(cell, tires):
         line(p_all._p, "Ganzjahresreifen", "all")
 
 
+# ---------------------------------------------------------------- электромобили и гибриды
+
+EV_TYPES = (("bev", "Elektro", "Электромобиль (BEV)"),
+            ("phev", "Plug-in-Hybrid", "Подключаемый гибрид (PHEV)"),
+            ("hev", "Vollhybrid", "Гибрид (HEV)"),
+            ("mhev", "Mild-Hybrid", "Мягкий гибрид (MHEV)"))
+# (ключ, подпись в оригинале, подпись в переводе, единица нем., единица рус.)
+EV_FIELDS = (("capacity", "Batterie", "Ёмкость батареи (номинальная)", "kWh", "кВт·ч"),
+             ("soh", "SOH", "Состояние батареи (SoH)", "%", "%"),
+             ("capacity_now", "Restkapazität", "Остаточная ёмкость батареи", "kWh", "кВт·ч"),
+             ("range", "Reichweite", "Запас хода при полном заряде", "km", "км"),
+             ("kw", "E-Motor", "Мощность электродвигателя", "kW", "кВт"),
+             ("cycles", "Ladezyklen", "Количество циклов заряда", "", ""),
+             ("plug", "Ladeanschluss", "Разъём зарядки", "", ""))
+# электромобиль: строки осмотра про ДВС называются по-своему (то же число строк — вёрстка бланка не едет)
+EV_BEV_DE = (("Funktion des Motors", "Funktion des Elektromotors"),
+             ("Funktion des Motors", "Funktion des Bordladegeräts"),
+             ("Zustand der Antriebsriemen", "Zustand der Hochvoltleitungen"),
+             ("Öllecks am Motor", "Dichtheit der Antriebseinheit"),
+             ("Zustand des Kraftstoffsystems", "Zustand des Batteriegehäuses"),
+             ("Zustand der Abgasanlage", "Zustand des Ladeanschlusses"),
+             ("Funktion des Verbrennungsmotors", "Funktion des Hochvoltsystems"))
+# электромобиль: тексты перевода, где в бланке речь о ДВС — (номер раздела, какой по счёту абзац в нём): текст
+EV_BEV_RU = {
+    (3, 0): "Проверены функции и состояние автомобиля в движении: работа электропривода, подвески, рулевого "
+            "управления, электрооборудования, тормозной системы (включая рекуперацию), навигации и ключей. Все "
+            "элементы управления функционируют исправно, посторонние шумы и отклонения в работе не выявлены. – В норме.",
+    (7, 0): "Проведена проверка уровня технических жидкостей, состояния высоковольтных кабелей и разъёмов, системы "
+            "охлаждения батареи и силовой электроники, наличия утечек. Отклонений не выявлено.",
+    (7, 1): "Двигателя внутреннего сгорания в автомобиле нет: моторное масло, масляный, воздушный и топливный "
+            "фильтры не применяются. – В норме.",
+    (9, 0): "Проверены герметичность редуктора и привода, корпус и крепление высоковольтной батареи, тормозные "
+            "магистрали, защитные элементы и днище. Следов повреждений и течей не обнаружено. – В норме.",
+    (10, 0): "Проверена работа электропривода, высоковольтной батареи и основных электронных систем, включая ABS, "
+             "ESP, подушки безопасности и климатическую систему. Выполнена сверка VIN-номера и показаний пробега "
+             "с блоками управления. Несоответствий не выявлено. – В норме.",
+}
+EV_TITLE_RU = "Высоковольтная батарея и электропривод"
+
+
+def ev_num(text):
+    """Число из поля: «77,4» / «77.4 кВт» -> Decimal или None."""
+    from decimal import Decimal, InvalidOperation
+    m = re.search(r"\d+(?:[.,]\d+)?", str(text or "").replace("\u00a0", "").replace(" ", ""))
+    if not m:
+        return None
+    try:
+        return Decimal(m.group(0).replace(",", "."))
+    except InvalidOperation:
+        return None
+
+
+def ev_show(text):
+    """Число для документа: запятая, без хвостовых нулей; не число — как вписано."""
+    n = ev_num(text)
+    if n is None or not re.fullmatch(r"[\d\s.,\u00a0]+", str(text or "").strip()):
+        return str(text or "").strip()
+    return (f"{n:f}".rstrip("0").rstrip(".") if "." in f"{n:f}" else f"{n:f}").replace(".", ",")
+
+
+def ev_rest(capacity, soh):
+    """Остаточная ёмкость: номинальная × SoH. Пусто, если посчитать не из чего."""
+    c, h = ev_num(capacity), ev_num(soh)
+    if c is None or h is None or c <= 0 or not (0 < h <= 100):
+        return ""
+    from decimal import Decimal, ROUND_HALF_UP
+    return ev_show(str((c * h / Decimal(100)).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)))
+
+
+def ev_on(data):
+    ev = (data or {}).get("ev") or {}
+    return ev if ev.get("on") else None
+
+
+def ev_pairs(ev, lang):
+    """Строки блока батареи: [(подпись, значение)] — только заполненное."""
+    de = lang == "de"
+    out = []
+    typ = next((t for t in EV_TYPES if t[0] == ev.get("type")), None)
+    if typ:
+        out.append(("Antriebsart" if de else "Тип силовой установки", typ[1] if de else typ[2]))
+    for key, lde, lru, ude, uru in EV_FIELDS:
+        v = ev_show(ev.get(key))
+        if v:
+            unit = ude if de else uru
+            out.append((lde if de else lru, f"{v} {unit}".strip() if re.fullmatch(r"[\d,]+", v) else v))
+    if ev.get("no_faults"):
+        out.append(("HV-Fehler", "keine") if de else ("Ошибки высоковольтной системы", "не выявлено"))
+    return out
+
+
+def ev_text_ru(ev):
+    """Абзац перевода о батарее — только из того, что вписано."""
+    hybrid = ev.get("type") in ("phev", "hev", "mhev")
+    parts = ["Проведена диагностика высоковольтной батареи и " + ("гибридной силовой установки." if hybrid else "электропривода.")]
+    facts = []
+    for key, cap, unit in (("capacity", "номинальная ёмкость батареи", "кВт·ч"), ("soh", "состояние батареи (SoH)", "%"),
+                           ("capacity_now", "остаточная ёмкость", "кВт·ч")):
+        v = ev_show(ev.get(key))
+        if v:
+            facts.append(f"{cap} — {v} {unit}")
+    if facts:
+        parts.append(facts[0][0].upper() + facts[0][1:] + "".join(", " + f for f in facts[1:]) + ".")
+    for key, cap, unit in (("range", "Запас хода при полном заряде", "км"), ("kw", "Мощность электродвигателя", "кВт"),
+                           ("cycles", "Количество циклов заряда", ""), ("plug", "Разъём зарядки", "")):
+        v = ev_show(ev.get(key))
+        if v:
+            parts.append(f"{cap} — {v} {unit}".strip() + ".")
+    if ev.get("no_faults"):
+        parts.append("Ошибок в высоковольтной системе не выявлено. – В норме.")
+    return " ".join(parts)
+
+
+def ev_ru_defaults(sections, bev):
+    """Каким должен быть текст разделов перевода: {idx: текст} — для электромобиля вместо слов о ДВС."""
+    out, seen = {}, {}
+    for s in sections:
+        m = re.match(r"^(\d+)\.", s["title"])
+        if not m:
+            continue
+        n = int(m.group(1))
+        k = seen.get(n, 0)
+        seen[n] = k + 1
+        if bev and (n, k) in EV_BEV_RU:
+            out[s["idx"]] = EV_BEV_RU[(n, k)]
+    return out
+
+
+def _ev_table_de(d, base_tbl, sep_par, pairs):
+    """Таблица батареи под таблицей двигателя: по три пары «подпись — значение» в строке, в том же оформлении."""
+    import copy
+    from docx.table import Table
+    tbl = copy.deepcopy(base_tbl)
+    trs = [x for x in tbl if x.tag == _WNS + "tr"]
+    proto = trs[0]
+    for tr in trs[1:]:
+        tbl.remove(tr)
+    widths = [1400, 1500] * 3
+    grid = tbl.find(_WNS + "tblGrid")
+    cols = [g for g in grid if g.tag == _WNS + "gridCol"] if grid is not None else []
+    if len(cols) == 6:
+        for g, w in zip(cols, widths):
+            g.set(_WNS + "w", str(w))
+    n_rows = (len(pairs) + 2) // 3
+    rows = [proto] + [copy.deepcopy(proto) for _ in range(n_rows - 1)]
+    for tr in rows[1:]:
+        tbl.append(tr)
+    for tr in rows:
+        h = tr.find(_WNS + "trPr/" + _WNS + "trHeight")
+        if h is not None:
+            h.set(_WNS + "val", "340")
+        tcs = [x for x in tr if x.tag == _WNS + "tc"]
+        if len(tcs) == 6:
+            for tc, w in zip(tcs, widths):
+                tw = tc.find(_WNS + "tcPr/" + _WNS + "tcW")
+                if tw is not None:
+                    tw.set(_WNS + "w", str(w))
+    if sep_par is not None:
+        sep = copy.deepcopy(sep_par)
+        for sz in sep.iter(_WNS + "sz", _WNS + "szCs"):
+            sz.set(_WNS + "val", "6")                 # тонкая строка-разделитель: две таблицы подряд Word склеил бы
+        base_tbl.addnext(sep)
+        sep.addnext(tbl)
+    else:
+        base_tbl.addnext(tbl)
+    t = Table(tbl, d)
+    flat = [c for r in t.rows for c in _row_cells(r)]
+    for i in range(len(flat) // 2):
+        lab, val = pairs[i] if i < len(pairs) else ("", "")
+        _set_cell(flat[2 * i], lab)
+        _set_cell(flat[2 * i + 1], val)
+    return t
+
+
 def fill_de(template, data, out_path):
     """Немецкий оригинал. data — словарь из form_data(); возвращает out_path."""
     docx = _docx()
     d = docx.Document(template)
+    ev = ev_on(data)
     p = _find_par(d, "INSPEKTIONSBERICHT")
     if p is not None:
         rs = _runs(p)
@@ -434,15 +609,60 @@ def fill_de(template, data, out_path):
             _set_cell(c, vin[i] if i < len(vin) else "")
     t = _find_table(d, "Kraftstoff")
     if t is not None:
+        if ev:                                        # блок батареи — отдельной таблицей сразу под двигателем
+            pairs = ev_pairs(ev, "de")
+            if pairs and len([x for x in t._tbl if x.tag == _WNS + "tr"]) == 1 and len(_row_cells(t.rows[0])) == 6:
+                nxt = t._tbl.getnext()
+                sep = nxt if nxt is not None and nxt.tag == _WNS + "p" and not _tc_text(nxt) else None
+                try:
+                    _ev_table_de(d, t._tbl, sep, pairs)
+                    # место под новую таблицу: строка двигателя ниже, одна из двух пустых строк над ней убрана —
+                    # первая страница бланка остаётся первой страницей
+                    h = t._tbl.find(_WNS + "tr/" + _WNS + "trPr/" + _WNS + "trHeight")
+                    if h is not None:
+                        h.set(_WNS + "val", "430")
+                    p1 = t._tbl.getprevious()
+                    p2 = p1.getprevious() if p1 is not None else None
+                    if all(x is not None and x.tag == _WNS + "p" and not _tc_text(x)
+                           and x.find(".//" + _WNS + "drawing") is None for x in (p1, p2)):
+                        p1.getparent().remove(p1)
+                    # и до двух пустых строк перед разрывом страницы — иначе разрыв уезжает на пустую страницу
+                    el, brk = t._tbl.getnext(), None
+                    while el is not None and brk is None:
+                        if el.tag == _WNS + "p" and any(b.get(_WNS + "type") == "page" for b in el.iter(_WNS + "br")):
+                            brk = el
+                        el = el.getnext()
+                    for _ in range(2):
+                        prev = brk.getprevious() if brk is not None else None
+                        if (prev is not None and prev.tag == _WNS + "p" and not _tc_text(prev)
+                                and prev.find(".//" + _WNS + "drawing") is None and prev.find(".//" + _WNS + "br") is None):
+                            prev.getparent().remove(prev)
+                except Exception:
+                    pass
         hp = str(data.get("hp", "")).strip()
+        vol = volume_de(data.get("liters"), data.get("ccm"))
         for label, val in (("Kraftstoff", data.get("fuel_de", "")),
-                           ("Hubraum", volume_de(data.get("liters"), data.get("ccm"))),
+                           ("Hubraum", vol),
                            ("Anzahl der PS.", hp)):
             c = _value_after(t, label)
             if c is not None:
                 _set_cell(c, val)
         if not hp:                                    # мощность не указана — графы в акте нет вовсе
             _drop_pair(t, "Anzahl der PS")
+        if ev and ev.get("type") == "bev" and not vol:
+            _drop_pair(t, "Hubraum")                  # у электромобиля объёма двигателя нет — графы тоже нет
+    if ev and ev.get("type") == "bev":                # строки осмотра про ДВС — по-электромобильному
+        todo = list(EV_BEV_DE)
+        for tb in d.tables:
+            if len(tb.rows) < 20:
+                continue
+            for row in tb.rows:
+                cells = _row_cells(row)
+                for c in cells[:2]:
+                    hit = next((k for k, (old, _new) in enumerate(todo) if c.text.strip() == old), None)
+                    if hit is not None:
+                        _set_cell(c, todo.pop(hit)[1])
+                        break
     t = _find_table(d, "Reifen")
     if t is not None:
         _fill_tires(t.cell(0, 0), data.get("tires") or {})
@@ -479,8 +699,10 @@ def ru_sections(template):
 
 def fill_ru(template, data, out_path, texts=None):
     """Русский перевод: табличка первой страницы и (если правили) тексты разделов. texts: {idx: текст}."""
+    import copy
     docx = _docx()
     r = docx.Document(template)
+    ev = ev_on(data)
     t = _find_table(r, "Номер документа")
     if t is not None:
         for label, val in (("Номер документа", str(data.get("number", ""))), ("Дата", data.get("date", ""))):
@@ -504,8 +726,20 @@ def fill_ru(template, data, out_path, texts=None):
             c = _value_after(t, label)
             if c is not None:
                 _set_cell(c, str(val))
+        proto = copy.deepcopy(t.rows[len(t.rows) - 1]._tr) if ev and len(t.rows) else None
         if not hp:                                    # мощность не указана — строки в переводе нет
             _drop_row(t, "Мощность")
+        if ev and ev.get("type") == "bev" and not volume_ru(data.get("liters"), data.get("ccm")):
+            _drop_row(t, "Объём двигателя")
+        if proto is not None:                         # строки батареи — в конец таблицы автомобиля
+            from docx.table import _Row
+            for label, val in ev_pairs(ev, "ru"):
+                tr = copy.deepcopy(proto)
+                t._tbl.append(tr)
+                cells = _row_cells(_Row(tr, t))
+                if len(cells) >= 2:
+                    _set_cell(cells[0], label)
+                    _set_cell(cells[-1], val)
     pars = r.paragraphs
     for idx, text in (texts or {}).items():
         try:
@@ -514,6 +748,24 @@ def fill_ru(template, data, out_path, texts=None):
                 _set_par(p, str(text).strip())
         except Exception:
             continue
+    body_text = str((ev or {}).get("text_ru") or "").strip()
+    if ev and body_text:                              # отдельный раздел о батарее — перед «Заключением»
+        heads = [(i, p) for i, p in enumerate(pars) if re.match(r"^\d+\.\s", p.text.strip())]
+        if heads and heads[-1][0] + 1 < len(pars):
+            i, hp_ = heads[-1]
+            num = int(re.match(r"^(\d+)", hp_.text.strip()).group(1)) + 1
+            tp_ = next((p for p in pars[i + 1:] if p.text.strip()), None)
+            end = next((p for p in pars[i + 1:] if _norm(p.text) == "заключение"), None)
+            if tp_ is not None:
+                h2, t2 = copy.deepcopy(hp_._p), copy.deepcopy(tp_._p)
+                if end is not None:
+                    end._p.addprevious(h2)
+                else:
+                    pars[-1]._p.addnext(h2)
+                h2.addnext(t2)
+                from docx.text.paragraph import Paragraph
+                _set_par(Paragraph(h2, hp_._parent), f"{num}. {EV_TITLE_RU}")
+                _set_par(Paragraph(t2, tp_._parent), body_text)
     r.save(out_path)
     return out_path
 
@@ -630,7 +882,21 @@ def ai_translate(texts, to, chat, status=None, cancel=None):
 
 # ---------------------------------------------------------------- самопроверка
 
+def _selftest_ev():
+    assert ev_show("77.40") == "77,4" and ev_show("92") == "92" and ev_show("CCS / Typ 2") == "CCS / Typ 2" and ev_show("") == ""
+    assert ev_rest("77,4", "92") == "71,2" and ev_rest("", "92") == "" and ev_rest("77", "130") == "" and ev_rest("60", "100") == "60"
+    ev = {"on": True, "type": "bev", "capacity": "77", "soh": "92", "capacity_now": "70.8", "range": "410", "no_faults": True}
+    assert ev_pairs(ev, "de") == [("Antriebsart", "Elektro"), ("Batterie", "77 kWh"), ("SOH", "92 %"),
+                                  ("Restkapazität", "70,8 kWh"), ("Reichweite", "410 km"), ("HV-Fehler", "keine")]
+    assert ev_pairs(ev, "ru")[1] == ("Ёмкость батареи (номинальная)", "77 кВт·ч") and ev_pairs({"on": True}, "ru") == []
+    t = ev_text_ru(ev)
+    assert "SoH) — 92 %" in t and "410 км" in t and t.endswith("– В норме.") and "циклов" not in t
+    assert "В норме" not in ev_text_ru({"type": "hev", "soh": "88"}) and "гибридной" in ev_text_ru({"type": "hev"})
+    assert ev_on({"ev": {"on": False, "soh": "9"}}) is None and ev_on({}) is None
+
+
 def selftest():
+    _selftest_ev()
     """Проверка без бланков: словарь, форматы, почерк, схемы."""
     assert translate("color", "grau", "ru") == "Серый" and translate("gear", "акпп", "de") == "Automatik"
     assert translate("color", "небесный", "de") is None and translate("fuel", "", "ru") == ""

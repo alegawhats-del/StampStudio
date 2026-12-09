@@ -609,7 +609,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.23.3"
+APP_VERSION = "6.24.0"
 EDITION = "main"                 # main — основная, canon — для сканеров Canon
 APP_TITLE = "Stamp Studio" + (" Canon" if EDITION == "canon" else "")
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
@@ -13272,6 +13272,95 @@ class ActPage(QDialog):
         f.addRow("Двигатель:", row)
         fl.addWidget(box)
 
+        # ---- электромобиль / гибрид: блок батареи, включается переключателем
+        box = QGroupBox("Электромобиль или гибрид")
+        ev = QVBoxLayout(box)
+        ev.setSpacing(6)
+        self.chk_ev = QCheckBox("Это электромобиль или гибрид — заполнить данные батареи")
+        self.chk_ev.setToolTip("Включите — и в акт и в перевод добавится блок высоковольтной батареи:\n"
+                               "ёмкость, состояние (SoH), запас хода и остальное, что заполните ниже.\n"
+                               "Пустые поля в документы не попадают.")
+        ev.addWidget(self.chk_ev)
+        self.ev_body = QWidget()
+        ef = QFormLayout(self.ev_body)
+        ef.setContentsMargins(0, 2, 0, 0)
+        ef.setSpacing(6)
+        self.cmb_ev = QComboBox()
+        for key, _de, ru_ in ACT.EV_TYPES:
+            self.cmb_ev.addItem(ru_, key)
+        self.cmb_ev.setToolTip("Электромобиль (BEV): строки осмотра про двигатель внутреннего сгорания, топливо и выхлоп\n"
+                               "в акте заменяются на электромобильные, тексты перевода — тоже.\n"
+                               "Гибриды: бланк остаётся обычным, добавляется только блок батареи.")
+        ef.addRow("Тип:", self.cmb_ev)
+        self.ev = {}
+
+        def ev_line(key, ph, w=90, tip=""):
+            e = QLineEdit()
+            e.setPlaceholderText(ph)
+            e.setMaximumWidth(w)
+            if tip:
+                e.setToolTip(tip)
+            self.ev[key] = e
+            return e
+
+        row = QHBoxLayout()
+        row.addWidget(ev_line("capacity", "77", 70, "Номинальная (паспортная) ёмкость батареи, кВт·ч"))
+        row.addWidget(QLabel("кВт·ч"))
+        row.addSpacing(10)
+        row.addWidget(QLabel("состояние (SoH)"))
+        row.addWidget(ev_line("soh", "92", 60, "Остаточная ёмкость батареи в процентах от новой — по диагностике"))
+        row.addWidget(QLabel("%"))
+        row.addStretch(1)
+        ef.addRow("Батарея:", row)
+        row = QHBoxLayout()
+        row.addWidget(ev_line("capacity_now", "70,8", 70, "Считается сама: ёмкость × SoH. Можно вписать своё значение по диагностике"))
+        row.addWidget(QLabel("кВт·ч"))
+        row.addSpacing(10)
+        row.addWidget(QLabel("запас хода"))
+        row.addWidget(ev_line("range", "410", 70, "Запас хода при полном заряде, км"))
+        row.addWidget(QLabel("км"))
+        row.addStretch(1)
+        ef.addRow("Остаточная ёмкость:", row)
+        row = QHBoxLayout()
+        row.addWidget(ev_line("kw", "150", 70, "Мощность электродвигателя, кВт"))
+        row.addWidget(QLabel("кВт"))
+        row.addSpacing(10)
+        row.addWidget(QLabel("циклов заряда"))
+        row.addWidget(ev_line("cycles", "312", 70, "Количество циклов заряда — если диагностика его показывает"))
+        row.addStretch(1)
+        ef.addRow("Электродвигатель:", row)
+        self.cmb_plug = QComboBox()
+        self.cmb_plug.setEditable(True)
+        self.cmb_plug.addItems(["", "CCS / Typ 2", "Typ 2", "CHAdeMO", "Typ 1", "GB/T", "NACS"])
+        self.cmb_plug.setMaximumWidth(170)
+        ef.addRow("Разъём зарядки:", self.cmb_plug)
+        self.chk_ev_ok = QCheckBox("ошибок высоковольтной системы не выявлено")
+        self.chk_ev_ok.setChecked(True)
+        self.chk_ev_ok.setToolTip("Снимите, если ошибки есть: строка «ошибок нет» в документы не попадёт,\n"
+                                  "а что именно найдено — впишите в текст раздела ниже.")
+        ef.addRow("", self.chk_ev_ok)
+        self.txt_ev = QTextEdit()
+        self.txt_ev.setAcceptRichText(False)
+        self.txt_ev.setFixedHeight(92)
+        self.txt_ev.setToolTip("Текст отдельного раздела перевода «Высоковольтная батарея и электропривод».\n"
+                               "Собирается сам из полей выше; можно поправить руками.")
+        ef.addRow("Текст в перевод:", self.txt_ev)
+        self.b_ev_text = QPushButton("Собрать текст заново")
+        self.b_ev_text.setToolTip("Заменить текст раздела тем, что получается из полей")
+        self.b_ev_text.clicked.connect(lambda *_: self._ev_text(force=True))
+        ef.addRow("", self.b_ev_text)
+        ev.addWidget(self.ev_body)
+        self.ev_body.hide()
+        fl.addWidget(box)
+        self._ev_auto, self._ev_rest_auto, self._sec_bev = True, True, {}
+        self.chk_ev.toggled.connect(self._ev_toggled)
+        self.cmb_ev.currentIndexChanged.connect(lambda *_: self._ev_changed())
+        self.cmb_plug.editTextChanged.connect(lambda *_: self._ev_text())
+        self.chk_ev_ok.toggled.connect(lambda *_: self._ev_text())
+        for key, e in self.ev.items():
+            e.textEdited.connect(lambda _t, k=key: self._ev_typed(k))
+        self.txt_ev.textChanged.connect(self._ev_text_typed)
+
         box = QGroupBox("Значения с переводом")
         g = QGridLayout(box)
         g.setHorizontalSpacing(8)
@@ -13455,8 +13544,10 @@ class ActPage(QDialog):
             te.setFixedHeight(max(52, min(150, 24 + 19 * (len(s["text"]) // 78 + 1))))
             self.tr_lay.addWidget(te)
             self._sections.append((s["idx"], s["text"], te))
+        self._sec_bev = ACT.ev_ru_defaults(secs, True)   # какими становятся тексты о ДВС у электромобиля
+        self._ev_sections()
         b = QPushButton("Вернуть текст как в бланке")
-        b.clicked.connect(lambda: [te.setPlainText(orig) for _i, orig, te in self._sections])
+        b.clicked.connect(lambda: ([te.setPlainText(orig) for _i, orig, te in self._sections], self._ev_sections()))
         self.tr_lay.addWidget(b, 0, Qt.AlignLeft)
         self.tr_lay.addStretch(1)
 
@@ -13714,9 +13805,80 @@ class ActPage(QDialog):
         except Exception:
             return 0
 
+    # ---- электромобиль / гибрид
+    def ev_data(self):
+        """Блок батареи для документов; {'on': False}, если переключатель выключен."""
+        if not self.chk_ev.isChecked():
+            return {"on": False}
+        d = {k: e.text().strip() for k, e in self.ev.items()}
+        d.update(on=True, type=self.cmb_ev.currentData(), plug=self.cmb_plug.currentText().strip(),
+                 no_faults=self.chk_ev_ok.isChecked(), text_ru=self.txt_ev.toPlainText().strip())
+        return d
+
+    def _ev_toggled(self, on):
+        self.ev_body.setVisible(bool(on))
+        self._ev_changed()
+
+    def _ev_changed(self):
+        """Сменился тип или сам переключатель: топливо, тексты разделов и текст о батарее — под него."""
+        on, typ = self.chk_ev.isChecked(), self.cmb_ev.currentData()
+        cd, cr = self.pair["fuel"]
+        want = {"bev": ("Elektro", "Электро"), "phev": ("Plug-in-Hybrid", "Подключаемый гибрид")}.get(typ) if on else None
+        mine = {("Elektro", "Электро"), ("Plug-in-Hybrid", "Подключаемый гибрид")}
+        have = (cd.currentText().strip(), cr.currentText().strip())
+        if want and (have == ("", "") or have in mine) and have != want:      # топливо ставится само, чужое не трогается
+            self._set_pair(cd, want[0])
+            self._set_pair(cr, want[1])
+        self._ev_sections()
+        self._ev_text()
+
+    def _ev_sections(self):
+        """Электромобиль: нетронутые тексты перевода про ДВС меняются на электромобильные; иначе — обратно."""
+        bev = self.chk_ev.isChecked() and self.cmb_ev.currentData() == "bev"
+        for idx, orig, te in self._sections:
+            alt = self._sec_bev.get(idx)
+            if not alt:
+                continue
+            cur = te.toPlainText().strip()
+            if bev and cur == orig.strip():
+                te.setPlainText(alt)
+            elif not bev and cur == alt.strip():
+                te.setPlainText(orig)
+
+    def _ev_typed(self, key):
+        if key == "capacity_now":
+            self._ev_rest_auto = not self.ev["capacity_now"].text().strip()
+        if key in ("capacity", "soh", "capacity_now") and self._ev_rest_auto:
+            self.ev["capacity_now"].setText(ACT.ev_rest(self.ev["capacity"].text(), self.ev["soh"].text()))
+        self._ev_text()
+
+    def _ev_text(self, force=False):
+        """Текст раздела о батарее собирается из полей, пока его не правили руками."""
+        if force:
+            self._ev_auto = True
+        if not self._ev_auto:
+            return
+        d = self.ev_data()
+        self.txt_ev.blockSignals(True)
+        self.txt_ev.setPlainText(ACT.ev_text_ru(d) if d.get("on") else "")
+        self.txt_ev.blockSignals(False)
+
+    def _ev_text_typed(self):
+        self._ev_auto = not self.txt_ev.toPlainText().strip()
+
+    def _ev_clear(self):
+        for e in self.ev.values():
+            e.clear()
+        self.cmb_plug.setEditText("")
+        self.cmb_ev.setCurrentIndex(0)
+        self.chk_ev_ok.setChecked(True)
+        self._ev_auto, self._ev_rest_auto = True, True
+        self.chk_ev.setChecked(False)
+        self._ev_changed()
+
     def form_filled(self):
         """Есть ли в форме данные автомобиля (то, что стирает «Очистить»)."""
-        return bool(any(e.text().strip() and e.text().strip() != self.CAR_DEFAULTS.get(k, "") for k, e in self.ed.items())
+        return bool(self.chk_ev.isChecked() or any(e.text().strip() and e.text().strip() != self.CAR_DEFAULTS.get(k, "") for k, e in self.ed.items())
                     or any(c.currentText().strip() for pair in self.pair.values() for c in pair)
                     or any(chk.isChecked() or ed.text().strip() for chk, ed in self.tire.values())
                     or self.txt_cru.toPlainText().strip() or any(self.board.values().values())
@@ -13741,6 +13903,7 @@ class ActPage(QDialog):
         for chk, ed in self.tire.values():
             chk.setChecked(False)
             ed.clear()
+        self._ev_clear()
         self.txt_cru.clear()
         self.txt_cde.setPlainText(ACT.DEFAULT_COMMENT_DE)
         self.ed_start.setText("-")
@@ -13763,6 +13926,7 @@ class ActPage(QDialog):
         d["comment_ru"] = self.txt_cru.toPlainText().strip()
         d["start_de"] = self.ed_start.text().strip() or "-"
         d["lkp"] = self.board.values()
+        d["ev"] = self.ev_data()
         return d
 
     def problems(self, d):
@@ -13799,6 +13963,22 @@ class ActPage(QDialog):
                            " — допишите их («Изменить») или уберите из замеров")
         if not d["lkp"]:
             warn.append("схема ЛКП пустая")
+        ev = d.get("ev") or {}
+        if ev.get("on"):
+            soh = ACT.ev_num(ev.get("soh"))
+            if ev.get("soh") and (soh is None or not (0 < soh <= 100)):
+                err.append("состояние батареи (SoH) — число от 1 до 100")
+            for key, cap in (("capacity", "ёмкость батареи"), ("capacity_now", "остаточная ёмкость"), ("range", "запас хода"),
+                             ("kw", "мощность электродвигателя"), ("cycles", "циклов заряда")):
+                if ev.get(key) and ACT.ev_num(ev.get(key)) is None:
+                    err.append(f"блок батареи: «{cap}» — нужно число")
+            c, cn = ACT.ev_num(ev.get("capacity")), ACT.ev_num(ev.get("capacity_now"))
+            if c is not None and cn is not None and cn > c:
+                warn.append("остаточная ёмкость батареи больше номинальной")
+            if not any(ev.get(k) for k in ("capacity", "soh", "capacity_now", "range", "kw", "cycles", "plug")):
+                warn.append("блок батареи включён, но данные не заполнены — в акт попадёт только тип силовой установки")
+            if ev.get("type") == "bev" and (d.get("liters") or d.get("ccm")):
+                warn.append("электромобиль, а объём двигателя заполнен — графа объёма попадёт в акт")
         return err, warn
 
     def _group_edit(self, e):
