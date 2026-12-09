@@ -55,6 +55,7 @@ import stamp_ai as AI
 import stamp_word as SW
 import stamp_cloud as CLOUD
 import stamp_act as ACT
+import stamp_act_pl as ACTPL
 import stamp_license as LIC
 import stamp_tools as TOOLS
 import stamp_decline as DECL
@@ -609,7 +610,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.24.2"
+APP_VERSION = "6.25.0"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon
 APP_TITLE = "Stamp Studio" + (" Canon" if EDITION == "canon" else "")
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
@@ -811,8 +812,8 @@ def draft_delete(did: str):
 ACT_DRAFT_DIR = os.path.join(LIB_DIR, "act_drafts")
 
 
-def act_draft_list() -> list:
-    """Черновики акта осмотра — свежие сверху: [{id, title, folder, time, state}]."""
+def act_draft_list(form: str = "de") -> list:
+    """Черновики акта осмотра — свежие сверху: [{id, title, folder, time, state}]. form — бланк: 'de' или 'pl'."""
     out = []
     try:
         names = [n for n in os.listdir(ACT_DRAFT_DIR) if n.endswith(".json")]
@@ -822,7 +823,7 @@ def act_draft_list() -> list:
         try:
             with open(os.path.join(ACT_DRAFT_DIR, n), "r", encoding="utf-8") as f:
                 d = json.load(f)
-            if isinstance(d, dict) and isinstance(d.get("state"), dict):
+            if isinstance(d, dict) and isinstance(d.get("state"), dict) and (d["state"].get("form") or "de") == form:
                 d["id"] = n[:-5]
                 out.append(d)
         except Exception:
@@ -12537,10 +12538,57 @@ def act_kit_store(val: dict):
                 f.write(base64.b64decode(val[k]))
 
 
+def act_pl_path(which: str) -> str:
+    return os.path.join(ACT_DIR, ACTPL.KIT_FILES[which])
+
+
+def act_pl_ensure() -> bool:
+    """Бланки польского акта идут с программой: кладутся в библиотеку, если их там нет или они не те."""
+    try:
+        import base64
+        import stamp_act_pl_kit
+        os.makedirs(ACT_DIR, exist_ok=True)
+        for k in ACTPL.KIT_FILES:
+            data = base64.b64decode("".join(stamp_act_pl_kit.BLANKS[k]) if not isinstance(stamp_act_pl_kit.BLANKS[k], str)
+                                    else stamp_act_pl_kit.BLANKS[k])
+            path = act_pl_path(k)
+            try:
+                with open(path, "rb") as f:
+                    same = f.read() == data
+            except OSError:
+                same = False
+            if not same:
+                with open(path, "wb") as f:
+                    f.write(data)
+    except Exception:
+        pass
+    return all(os.path.isfile(act_pl_path(k)) for k in ACTPL.KIT_FILES)
+
+
+ACT_FORMS = (("de", "Германия — Kreuzberg (схема ЛКП)"), ("pl", "Польша — DKS Serwis (крестики)"))
+
+
+def act_form_sync(combo, form):
+    combo.blockSignals(True)
+    combo.setCurrentIndex(max(0, combo.findData(form)))
+    combo.blockSignals(False)
+
+
+def act_form_combo(win, form):
+    """Переключатель бланка акта: немецкий или польский — у каждого своя страница заполнения."""
+    c = QComboBox()
+    for k, t in ACT_FORMS:
+        c.addItem(t, k)
+    c.setToolTip("Какой акт заполняем. У польского бланка своя форма: параметры и комплектация отмечаются крестиками.")
+    act_form_sync(c, form)
+    c.currentIndexChanged.connect(lambda *_: win.act_form_switch(c.currentData()))
+    return c
+
+
 def act_doc_name(name: str) -> bool:
     """Имя документа акта осмотра («(Kreuzberg) 04.11 Kia Sportage», «Перевод инспекции 04.11 …»):
     такие имена программа не меняет — ни ИИ, ни шаблонами, ни добавкой «скан»."""
-    return bool(re.match(r"^(\(Kreuzberg\)|Перевод инспекции) \d{2}\.\d{2} \S", str(name or "")))
+    return bool(re.match(r"^(\(Kreuzberg\)|\(DKS\)|Перевод инспекции) \d{2}\.\d{2} \S", str(name or "")))
 
 
 ACT_SIGN_W = 30.0                 # ширина подписи мастера на листе по умолчанию, мм
@@ -13191,6 +13239,8 @@ class ActPage(QDialog):
         box = QGroupBox("Акт")
         f = QFormLayout(box)
         f.setSpacing(6)
+        self.cmb_form = act_form_combo(win, "de")
+        f.addRow("Бланк:", self.cmb_form)
         row = QHBoxLayout()
         self.ed_number = QLineEdit(str(act_next_number()))
         self._num_manual = False                 # номер вписан руками — общий счётчик от него не двигается
@@ -13552,6 +13602,7 @@ class ActPage(QDialog):
     def refresh(self):
         """Вызывается при каждом показе страницы: бланки, счётчик, список мастеров."""
         ready = act_kit_ready()
+        act_form_sync(self.cmb_form, "de")
         self.lbl_kit.setText("" if ready else "Бланки не загружены — нажмите «Бланки…»")
         self.btn_make.setEnabled(True)
         cur = self.cmb_master.currentText()
@@ -14436,6 +14487,865 @@ class ActPage(QDialog):
         else:
             QMessageBox.information(self.win, "Акт осмотра",
                                     f"Акт № {got}: оригинал открыт на странице, перевод сохранён в Word:\n"
+                                    f"{os.path.basename(ru_path)}\n\n"
+                                    "Готовый PDF перевода сделать не удалось (нужен Microsoft Word). "
+                                    "Откройте перевод в списке файлов и сохраните его в PDF.")
+
+
+class ActPlPage(QDialog):
+    """Польский акт осмотра: оригинал с крестиками (Protokół oględzin) и перевод на русский.
+    Всё подписано по-русски; в оригинал уходят польские значения — из словаря программы, от ИИ или вписанные руками."""
+
+    STATES3 = ((ACTPL.OK, "В норме"), (ACTPL.BAD, "Не в норме"), (ACTPL.NONE, "Нет — прочерк"))
+    CAR_DEFAULTS = {"seats": "5", "doors": "5", "owners": "1"}
+    CAR_KEYS = ("brand", "model", "year", "mileage", "vin", "liters", "ccm")
+    COMBOS = (("type", "Тип ТС:", ACTPL.TYPES, "car"), ("body", "Кузов:", ACTPL.BODIES, "sedan"),
+              ("state", "Состояние:", ACTPL.STATES, "vgood"), ("fuel", "Топливо:", ACTPL.FUELS, "petrol"),
+              ("gear", "Коробка:", ACTPL.GEARS, "auto"))
+    CARD_WORDS = {"fuel": (("электр", "electric"), ("гибрид", "hybrid"), ("газ", "lpg"), ("диз", "diesel"), ("бенз", "petrol")),
+                  "gear": (("вариатор", "cvt"), ("робот", "robot"), ("мех", "manual"), ("мкпп", "manual"), ("авт", "auto"), ("акпп", "auto")),
+                  "body": (("кроссовер", "cross"), ("внедорож", "cross"), ("седан", "sedan"), ("купе", "coupe"), ("пикап", "pickup"),
+                           ("хэтч", "hatch"), ("хетч", "hatch"), ("лифтбек", "hatch"), ("кабри", "cabrio"), ("фургон", "furgon"),
+                           ("универсал", "kombi"), ("родстер", "roadster"), ("автобус", "autobus"))}
+
+    _fill_masters = ActPage._fill_masters
+    master = ActPage.master
+    _master_add = ActPage._master_add
+    _master_edit = ActPage._master_edit
+    _master_del = ActPage._master_del
+    _group_edit = ActPage._group_edit
+    card_car = ActPage.card_car
+    BRANDS2 = ActPage.BRANDS2
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.setWindowFlags(Qt.Widget)
+        self.setObjectName("aipage")
+        self._auto = set()                  # польские значения, которые подставила программа (их можно заменять)
+        self._draft_id, self._clean, self._card_dir = "", None, None
+        st_ = settings_load()
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 10, 16, 10)
+        root.setSpacing(8)
+
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        b_back = QPushButton(" К документу")
+        b_back.setIcon(draw_icon("back", win._icon_color()))
+        b_back.setIconSize(QSize(16, 16))
+        b_back.setCursor(Qt.PointingHandCursor)
+        b_back.setToolTip("Вернуться к странице документа (Esc). Введённое здесь останется.")
+        b_back.clicked.connect(lambda: win.ai_mode(False))
+        win._themed_buttons.append((b_back, "back", False))
+        head.addWidget(b_back)
+        ttl = QLabel("АКТ · ПОЛЬША")
+        ttl.setObjectName("paneltitle")
+        head.addWidget(ttl)
+        self.lbl_bad = QLabel("")
+        self.lbl_bad.setObjectName("hint")
+        self.lbl_bad.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)     # счётчик уступает место кнопкам
+        head.addWidget(self.lbl_bad, 1)
+        self.btn_clear = QPushButton(" Очистить")
+        self.btn_clear.setIcon(draw_icon("trash", win._icon_color()))
+        self.btn_clear.setIconSize(QSize(15, 15))
+        self.btn_clear.setToolTip("Очистить данные автомобиля, отметки и замечания под следующий автомобиль.\n"
+                                  "Дата, место осмотра и мастер остаются.")
+        self.btn_clear.clicked.connect(lambda *_: self.clear_form())
+        win._themed_buttons.append((self.btn_clear, "trash", False))
+        head.addWidget(self.btn_clear)
+        self.btn_card = QPushButton(" Из карточки")
+        self.btn_card.setIcon(draw_icon("datalist", win._icon_color()))
+        self.btn_card.setIconSize(QSize(15, 15))
+        self.btn_card.setToolTip("Взять данные автомобиля из карточки клиента открытой папки")
+        self.btn_card.clicked.connect(lambda *_: self.from_card())
+        win._themed_buttons.append((self.btn_card, "datalist", False))
+        head.addWidget(self.btn_card)
+        self.btn_draft = QPushButton("В черновик")
+        self.btn_draft.setToolTip("Отложить акт: всё введённое сохранится, и заполнение можно продолжить позже — "
+                                  "даже после закрытия программы.\nОтложенные акты — в кнопке с карандашом рядом.")
+        self.btn_draft.clicked.connect(lambda *_: self.draft_keep())
+        head.addWidget(self.btn_draft)
+        self.btn_drafts = QPushButton(" 0")
+        self.btn_drafts.setIcon(draw_icon("pen", win._icon_color()))
+        self.btn_drafts.setIconSize(QSize(15, 15))
+        self.btn_drafts.setToolTip("Черновики — отложенные акты: выберите — и продолжайте заполнение с того же места")
+        self.btn_drafts.clicked.connect(self.drafts_menu)
+        win._themed_buttons.append((self.btn_drafts, "pen", False))
+        head.addWidget(self.btn_drafts)
+        self.btn_ai = QPushButton(" Перевести ИИ")
+        self.btn_ai.setToolTip("Перевести на польский через ИИ замечания, которых нет в словаре программы:\n"
+                               "повреждения кузова, отклонения в проверке, цвет, дополнительную информацию.")
+        self.btn_ai.clicked.connect(self.translate_ai)
+        head.addWidget(self.btn_ai)
+        self.btn_make = QPushButton(" Создать акт")
+        self.btn_make.setObjectName("primary")
+        self.btn_make.setMinimumHeight(34)
+        self.btn_make.setToolTip("Заполнить оригинал (крестики встанут сами) и перевод, открыть оригинал — "
+                                 "дальше подпись, печать и сохранение как обычно")
+        self.btn_make.clicked.connect(self.make)
+        head.addWidget(self.btn_make)
+        root.addLayout(head)
+
+        split = QSplitter(Qt.Horizontal)
+        split.setChildrenCollapsible(False)
+        form_w = QWidget()
+        fl = QVBoxLayout(form_w)
+        fl.setContentsMargins(0, 0, 16, 0)
+        fl.setSpacing(8)
+
+        box = QGroupBox("Акт")
+        f = QFormLayout(box)
+        f.setSpacing(6)
+        self.cmb_form = act_form_combo(win, "pl")
+        f.addRow("Бланк:", self.cmb_form)
+        row = QHBoxLayout()
+        self.ed_date = QLineEdit(AI.today().strftime("%d.%m.%Y"))
+        self.ed_date.setMaximumWidth(110)
+        row.addWidget(self.ed_date)
+        row.addWidget(QLabel("время:"))
+        self.ed_time = QLineEdit(datetime.datetime.now().strftime("%H:%M"))
+        self.ed_time.setMaximumWidth(70)
+        self.ed_time.setToolTip("Время осмотра — в оригинал (Czas)")
+        row.addWidget(self.ed_time)
+        row.addStretch(1)
+        f.addRow("Дата осмотра:", row)
+        self.ed_place = QLineEdit(str(st_.get("act_pl_place") or ACTPL.PLACE))
+        self.ed_address = QLineEdit(str(st_.get("act_pl_address") or ACTPL.ADDRESS))
+        self.ed_owner = QLineEdit(str(st_.get("act_pl_owner") or ACTPL.OWNER))
+        self.ed_place.setToolTip("Miejsce oględzin — место осмотра, как в бланке. Запоминается.")
+        self.ed_address.setToolTip("Adres — адрес сервиса, как в бланке. Запоминается.")
+        self.ed_owner.setToolTip("Właściciel — владелец. В бланке стоит прочерк.")
+        f.addRow("Место осмотра:", self.ed_place)
+        f.addRow("Адрес:", self.ed_address)
+        f.addRow("Владелец:", self.ed_owner)
+        row = QHBoxLayout()
+        self.cmb_master = QComboBox()
+        row.addWidget(self.cmb_master, 1)
+        for text, tip, slot in (("Добавить", "Новый мастер: имя, подпись, печать", self._master_add),
+                                ("Изменить", "Изменить выбранного мастера", self._master_edit),
+                                ("Удалить", "Убрать мастера из списка", self._master_del)):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+        f.addRow("Мастер:", row)
+        fl.addWidget(box)
+
+        box = QGroupBox("Автомобиль")
+        f = QFormLayout(box)
+        f.setSpacing(6)
+        self.ed = {}
+
+        def line(key, ph="", w=None, tip=""):
+            e = QLineEdit()
+            e.setPlaceholderText(ph)
+            if w:
+                e.setMaximumWidth(w)
+            if tip:
+                e.setToolTip(tip)
+            self.ed[key] = e
+            return e
+
+        row = QHBoxLayout()
+        row.addWidget(line("brand", "Марка — Mazda"), 1)
+        row.addWidget(line("model", "Модель — CX-5"), 1)
+        row.addWidget(line("year", "год", 70))
+        f.addRow("Марка, модель, год:", row)
+        row = QHBoxLayout()
+        row.addWidget(line("mileage", "23 356", 110))
+        self.ed["mileage"].textEdited.connect(lambda _t, e=self.ed["mileage"]: self._group_edit(e))
+        row.addWidget(QLabel("км"))
+        row.addStretch(1)
+        f.addRow("Пробег:", row)
+        row = QHBoxLayout()
+        e = line("vin", "17 знаков")
+        fnt = QFont("Consolas")
+        fnt.setStyleHint(QFont.Monospace)
+        e.setFont(fnt)
+        e.setMaxLength(24)
+        e.textEdited.connect(self._vin_edited)
+        row.addWidget(e, 1)
+        self.lbl_vin = QLabel("0 / 17")
+        self.lbl_vin.setObjectName("hint")
+        row.addWidget(self.lbl_vin)
+        f.addRow("VIN:", row)
+        row = QHBoxLayout()
+        self.cmb_color = QComboBox()
+        self.cmb_color.setEditable(True)
+        self.cmb_color.setInsertPolicy(QComboBox.NoInsert)
+        self.cmb_color.addItem("")
+        self.cmb_color.addItems([ru for ru, _pl in ACTPL.COLORS])
+        self.cmb_color.setToolTip("Цвет по-русски — в перевод. Польское название подставится само.")
+        row.addWidget(self.cmb_color, 1)
+        self.ed_color_pl = QLineEdit()
+        self.ed_color_pl.setPlaceholderText("по-польски — в оригинал")
+        self.ed_color_pl.setToolTip("Kolor — как будет написано в оригинале")
+        row.addWidget(self.ed_color_pl, 1)
+        f.addRow("Цвет:", row)
+        self.cmb_color.editTextChanged.connect(lambda t: self._ru_typed("color", t, self.ed_color_pl, ACTPL.COLORS))
+        self.ed_color_pl.textEdited.connect(lambda _t: self._auto.discard("color"))
+        row = QHBoxLayout()
+        row.addWidget(line("ccm", "1 998", 80, "Объём двигателя, см³ — в оригинал и в перевод"))
+        self.ed["ccm"].textEdited.connect(lambda _t, e=self.ed["ccm"]: self._group_edit(e))
+        row.addWidget(QLabel("см³"))
+        row.addWidget(line("liters", "2.0", 56, "Литры — только в перевод. Пусто — посчитаются из см³"))
+        row.addWidget(QLabel("л"))
+        row.addSpacing(10)
+        row.addWidget(line("hp", "150", 64, "Мощность, л. с. — в оригинале рядом в скобках встанут кВт"))
+        row.addWidget(QLabel("л. с."))
+        row.addWidget(line("kw", "110", 56, "кВт — считаются сами из л. с.; можно вписать по документам"))
+        row.addWidget(QLabel("кВт"))
+        row.addStretch(1)
+        f.addRow("Двигатель:", row)
+        self._kw_auto = True
+        self.ed["hp"].textEdited.connect(self._hp_typed)
+        self.ed["kw"].textEdited.connect(lambda t: setattr(self, "_kw_auto", not t.strip()))
+        row = QHBoxLayout()
+        for key, cap, tip in (("doors", "дверей", ""), ("seats", "мест", ""), ("owners", "владельцев", "Только в перевод")):
+            row.addWidget(QLabel(cap))
+            e = line(key, "", 44, tip)
+            e.setText(self.CAR_DEFAULTS.get(key, ""))
+            row.addWidget(e)
+        row.addStretch(1)
+        f.addRow("Количество:", row)
+        row = QHBoxLayout()
+        row.addWidget(line("gears", "6", 44, "Liczba biegów — число передач"))
+        row.addWidget(QLabel("шины"))
+        row.addWidget(line("tires", "марка и размер — Yokohama 225/55 R19", None, "Model i rozmiar opon — в оригинал"), 1)
+        f.addRow("Передач:", row)
+        fl.addWidget(box)
+
+        box = QGroupBox("Отметки в бланке — крестик встанет сам")
+        f = QFormLayout(box)
+        f.setSpacing(6)
+        self.cmb = {}
+        for key, cap, table, default in self.COMBOS:
+            c = QComboBox()
+            for k, pl, ru in table:
+                c.addItem(f"{ru}   ·   {pl}", k)
+            c.setCurrentIndex(max(0, c.findData(default)))
+            self.cmb[key] = c
+            f.addRow(cap, c)
+        fl.addWidget(box)
+
+        box = QGroupBox("Комплектность")
+        g = QGridLayout(box)
+        g.setHorizontalSpacing(12)
+        g.setVerticalSpacing(4)
+        self.kit = {}
+        for n, (key, pl, ru) in enumerate(ACTPL.KIT):
+            chk = QCheckBox(ru)
+            chk.setToolTip(pl)
+            chk.setChecked(key in ACTPL.KIT_DEFAULT)
+            g.addWidget(chk, n // 2, n % 2)
+            self.kit[key] = chk
+        fl.addWidget(box)
+        fl.addStretch(1)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(form_w)
+        scroll.setMinimumWidth(max(540, form_w.minimumSizeHint().width() + 22))    # поля слева не обрезаются
+        split.addWidget(scroll)
+
+        # ---------------- справа: проверка и кузов
+        self.tabs = QTabWidget()
+        host = QWidget()
+        hl = QVBoxLayout(host)
+        hl.setContentsMargins(8, 8, 8, 8)
+        hl.setSpacing(8)
+        row = QHBoxLayout()
+        note = QLabel("По умолчанию всё «в норме». Отметьте только отклонения — и коротко впишите, что не так.")
+        note.setObjectName("hint")
+        note.setWordWrap(True)
+        row.addWidget(note, 1)
+        b = QPushButton("Всё в норме")
+        b.setToolTip("Вернуть все строки проверки к исходным: «в норме», прочерки — где они стоят в бланке")
+        b.clicked.connect(lambda *_: self._checks_set(ACTPL.default_checks()))
+        row.addWidget(b)
+        hl.addLayout(row)
+        self.chk = {}                        # ключ строки → (состояние, замечание по-русски, по-польски, строка-обёртка)
+        for si, (pl_title, ru_title, rows) in enumerate(ACTPL.SECTIONS):
+            box = QGroupBox(f"{si + 1}. {ru_title}  ·  {pl_title}")
+            g = QGridLayout(box)
+            g.setHorizontalSpacing(8)
+            g.setVerticalSpacing(4)
+            for ri, (pl, ru, _ok, _none, dash) in enumerate(rows):
+                key = ACTPL.row_key(si, ri)
+                lab = QLabel(ru)
+                lab.setWordWrap(True)
+                lab.setToolTip(pl)
+                c = QComboBox()
+                for k, t in self.STATES3:
+                    c.addItem(t, k)
+                c.setCurrentIndex(2 if dash else 0)
+                c.setFixedWidth(150)
+                c.setFocusPolicy(Qt.StrongFocus)
+                c.wheelEvent = lambda ev: ev.ignore()            # колесо листает список проверки, а не меняет отметку
+                note_w = QWidget()
+                nl = QHBoxLayout(note_w)
+                nl.setContentsMargins(0, 0, 0, 2)
+                nl.setSpacing(6)
+                er = QComboBox()
+                er.setEditable(True)
+                er.setInsertPolicy(QComboBox.NoInsert)
+                er.addItem("")
+                er.addItems([r_ for r_, _p in ACTPL.DAMAGE[1:]])
+                er.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+                er.setMinimumContentsLength(10)
+                er.lineEdit().setPlaceholderText("что не так — по-русски (в перевод)")
+                er.wheelEvent = lambda ev: ev.ignore()
+                ep = QLineEdit()
+                ep.setPlaceholderText("по-польски (в оригинал)")
+                nl.addWidget(er, 1)
+                nl.addWidget(ep, 1)
+                note_w.hide()
+                g.addWidget(lab, ri * 2, 0)
+                g.addWidget(c, ri * 2, 1, Qt.AlignTop)
+                g.addWidget(note_w, ri * 2 + 1, 0, 1, 2)
+                self.chk[key] = (c, er, ep, note_w)
+                c.currentIndexChanged.connect(lambda _i, k=key: self._state_changed(k))
+                er.editTextChanged.connect(lambda t, k=key, p=ep: self._ru_typed("c" + k, t, p, ACTPL.DAMAGE))
+                ep.textEdited.connect(lambda _t, k=key: self._auto.discard("c" + k))
+            g.setColumnStretch(0, 1)
+            hl.addWidget(box)
+        hl.addStretch(1)
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setFrameShape(QFrame.NoFrame)
+        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        sc.setWidget(host)
+        self.tabs.addTab(sc, "Проверка")
+
+        host = QWidget()
+        hl = QVBoxLayout(host)
+        hl.setContentsMargins(8, 8, 8, 8)
+        hl.setSpacing(8)
+        box = QGroupBox("Повреждения кузова по зонам  ·  Strefa / Uszkodzenie")
+        g = QGridLayout(box)
+        g.setHorizontalSpacing(8)
+        g.setVerticalSpacing(4)
+        g.addWidget(self._hint("зона (номер — на схеме)"), 0, 0)
+        g.addWidget(self._hint("по-русски"), 0, 1)
+        g.addWidget(self._hint("по-польски"), 0, 2)
+        self.zone = {}
+        for i, (pl, ru) in enumerate(ACTPL.ZONES):
+            lab = QLabel(f"{i + 1}. {ru}")
+            lab.setToolTip(pl)
+            lab.setWordWrap(True)
+            lab.setMinimumWidth(140)
+            er = QComboBox()
+            er.setEditable(True)
+            er.setInsertPolicy(QComboBox.NoInsert)
+            er.addItems([r_ for r_, _p in ACTPL.DAMAGE])
+            er.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            er.setMinimumContentsLength(10)
+            er.wheelEvent = lambda ev: ev.ignore()
+            ep = QLineEdit("-")
+            ep.setMinimumWidth(90)
+            g.addWidget(lab, i + 1, 0)
+            g.addWidget(er, i + 1, 1)
+            g.addWidget(ep, i + 1, 2)
+            self.zone[str(i)] = (er, ep)
+            self._auto.add("z" + str(i))
+            er.editTextChanged.connect(lambda t, k=str(i), p=ep: self._ru_typed("z" + k, t, p, ACTPL.DAMAGE))
+            ep.textEdited.connect(lambda _t, k=str(i): self._auto.discard("z" + k))
+        g.setColumnStretch(0, 2)
+        g.setColumnStretch(1, 2)
+        g.setColumnStretch(2, 2)
+        hl.addWidget(box)
+        box = QGroupBox("Дополнительная информация  ·  Dodatkowe informacje")
+        v = QVBoxLayout(box)
+        v.setSpacing(4)
+        v.addWidget(self._hint("по-русски — в перевод:"))
+        self.txt_xru = QTextEdit()
+        self.txt_xru.setAcceptRichText(False)
+        self.txt_xru.setFixedHeight(54)
+        v.addWidget(self.txt_xru)
+        v.addWidget(self._hint("по-польски — в оригинал:"))
+        self.txt_xpl = QTextEdit()
+        self.txt_xpl.setAcceptRichText(False)
+        self.txt_xpl.setFixedHeight(54)
+        v.addWidget(self.txt_xpl)
+        hl.addWidget(box)
+        box = QGroupBox("Заключение — только в перевод")
+        v = QVBoxLayout(box)
+        self.txt_concl = QTextEdit()
+        self.txt_concl.setAcceptRichText(False)
+        self.txt_concl.setFixedHeight(76)
+        self.txt_concl.setPlainText(ACTPL.CONCLUSION_RU)
+        v.addWidget(self.txt_concl)
+        self.chk_kit_ru = QCheckBox("добавить в перевод строку «Комплектность»")
+        self.chk_kit_ru.setChecked(bool(st_.get("act_pl_kit_ru", True)))
+        v.addWidget(self.chk_kit_ru)
+        hl.addWidget(box)
+        hl.addStretch(1)
+        sc = QScrollArea()
+        sc.setWidgetResizable(True)
+        sc.setFrameShape(QFrame.NoFrame)
+        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        sc.setWidget(host)
+        self.tabs.addTab(sc, "Кузов и замечания")
+        split.addWidget(self.tabs)
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
+        split.setSizes([scroll.minimumWidth(), 720])
+        root.addWidget(split, 1)
+        self._fill_masters(st_.get("act_pl_last_master") or st_.get("act_last_master"))
+        self.refresh()
+
+    @staticmethod
+    def _hint(text):
+        lab = QLabel(text)
+        lab.setObjectName("hint")
+        return lab
+
+    @staticmethod
+    def _menu_show(menu, pos):
+        menu.exec(pos)
+
+    def _ink_preview(self):                      # общий код мастеров зовёт его после правки — здесь образца пасты нет
+        pass
+
+    # ---------------------------------------------------------- показ страницы
+    def refresh(self):
+        act_form_sync(self.cmb_form, "pl")
+        self._fill_masters(self.cmb_master.currentText())
+        folder = self.win.current_dir() or ""
+        if folder != self._card_dir:             # новая папка клиента — данные автомобиля из его карточки
+            self._card_dir = folder
+            if not (self._draft_id and self.form_filled()):
+                self._draft_id = ""
+                self.from_card(auto=True)
+                self._mark_clean()
+        self._drafts_count()
+        self._bad_count()
+
+    # ---------------------------------------------------------- ввод
+    def _vin_edited(self, text):
+        v = ACT.clean_vin(text)
+        e = self.ed["vin"]
+        if v != text:
+            pos = e.cursorPosition()
+            e.setText(v)
+            e.setCursorPosition(min(pos, len(v)))
+        self.lbl_vin.setText(f"{len(v)} / 17")
+        self.lbl_vin.setToolTip(ACT.vin_problem(v))
+
+    def _hp_typed(self, *_):
+        if self._kw_auto:
+            self.ed["kw"].setText(ACTPL.kw_from_hp(self.ed["hp"].text()))
+
+    def _ru_typed(self, name, text, pl_edit, table):
+        """Ввели по-русски — польское значение ставится по словарю, пока его не правили руками."""
+        if pl_edit.text().strip() and name not in self._auto:
+            return
+        tr = ACTPL.to_pl(text, table)
+        if tr is None:
+            if name in self._auto:               # прежняя подстановка больше не подходит
+                pl_edit.clear()
+            return
+        pl_edit.setText(tr)
+        self._auto.add(name)
+
+    def _state_changed(self, key):
+        c, er, ep, wrap = self.chk[key]
+        bad = c.currentData() == ACTPL.BAD
+        wrap.setVisible(bad)
+        if bad:
+            er.setFocus()
+        self._bad_count()
+
+    def _bad_count(self):
+        n = sum(1 for c, _r, _p, _w in self.chk.values() if c.currentData() == ACTPL.BAD)
+        z = sum(1 for er, _ep in self.zone.values() if er.currentText().strip() not in ("", "-"))
+        parts = ([f"отклонений: {n}"] if n else []) + ([f"кузов: {z}"] if z else [])
+        self.lbl_bad.setText(" · ".join(parts))
+        self.lbl_bad.setToolTip("Сколько строк проверки отмечено «не в норме» и сколько зон кузова с повреждениями")
+
+    def _checks_set(self, checks):
+        for key, (c, er, ep, _w) in self.chk.items():
+            st = (checks or {}).get(key) or {}
+            self._auto.discard("c" + key)
+            er.setEditText(str(st.get("ru") or ""))
+            ep.setText(str(st.get("pl") or ""))
+            c.setCurrentIndex(max(0, c.findData(st.get("state") or ACTPL.OK)))
+            self._state_changed(key)
+        self._bad_count()
+
+    # ---------------------------------------------------------- данные формы
+    def form_data(self):
+        d = {k: e.text().strip() for k, e in self.ed.items()}
+        d.update(form="pl", date=self.ed_date.text().strip(), time=self.ed_time.text().strip(),
+                 place=self.ed_place.text().strip(), address=self.ed_address.text().strip(),
+                 owner=self.ed_owner.text().strip() or "-", master=self.cmb_master.currentText().strip(),
+                 color_ru=self.cmb_color.currentText().strip(), color_pl=self.ed_color_pl.text().strip(),
+                 kit=[k for k, chk in self.kit.items() if chk.isChecked()], kit_in_ru=self.chk_kit_ru.isChecked(),
+                 extra_ru=self.txt_xru.toPlainText().strip(), extra_pl=self.txt_xpl.toPlainText().strip(),
+                 conclusion_ru=self.txt_concl.toPlainText().strip())
+        for key, c in self.cmb.items():
+            d[key] = c.currentData()
+        d["zones"] = {k: {"ru": er.currentText().strip() or "-", "pl": ep.text().strip() or "-"}
+                      for k, (er, ep) in self.zone.items()}
+        d["checks"] = {k: {"state": c.currentData(), "ru": er.currentText().strip() if c.currentData() == ACTPL.BAD else "",
+                           "pl": ep.text().strip() if c.currentData() == ACTPL.BAD else ""}
+                       for k, (c, er, ep, _w) in self.chk.items()}
+        return d
+
+    def form_filled(self):
+        """Есть ли в форме то, что стирает «Очистить»."""
+        d = self.form_data()
+        return bool(any(d[k] and d[k] != self.CAR_DEFAULTS.get(k, "") for k in self.ed) or d["color_ru"] or d["color_pl"]
+                    or d["extra_ru"] or d["extra_pl"] or d["checks"] != ACTPL.default_checks()
+                    or any(z["ru"] != "-" or z["pl"] != "-" for z in d["zones"].values())
+                    or sorted(d["kit"]) != sorted(ACTPL.KIT_DEFAULT)
+                    or any(d[key] != default for key, _c, _t, default in self.COMBOS)
+                    or d["conclusion_ru"] not in ("", ACTPL.CONCLUSION_RU))
+
+    def apply(self, d, keep_act=False):
+        """Поставить данные в форму (черновик или очистка). keep_act — дату, место и мастера не трогать."""
+        d = d or {}
+        if not keep_act:
+            for w, key in ((self.ed_date, "date"), (self.ed_time, "time"), (self.ed_place, "place"),
+                           (self.ed_address, "address"), (self.ed_owner, "owner")):
+                if d.get(key):
+                    w.setText(str(d[key]))
+            i = self.cmb_master.findText(str(d.get("master") or ""))
+            if i >= 0:
+                self.cmb_master.setCurrentIndex(i)
+        for k, e in self.ed.items():
+            e.setText(str(d.get(k, self.CAR_DEFAULTS.get(k, "")) or ""))
+        self._vin_edited(self.ed["vin"].text())
+        self._kw_auto = not self.ed["kw"].text().strip() or self.ed["kw"].text().strip() == ACTPL.kw_from_hp(self.ed["hp"].text())
+        self._auto.discard("color")
+        self.cmb_color.setEditText(str(d.get("color_ru") or ""))
+        self.ed_color_pl.setText(str(d.get("color_pl") or ""))
+        for key, _cap, _table, default in self.COMBOS:
+            c = self.cmb[key]
+            c.setCurrentIndex(max(0, c.findData(d.get(key) or default)))
+        kit = d.get("kit") if isinstance(d.get("kit"), list) else list(ACTPL.KIT_DEFAULT)
+        for k, chk in self.kit.items():
+            chk.setChecked(k in kit)
+        for k, (er, ep) in self.zone.items():
+            z = (d.get("zones") or {}).get(k) or {}
+            self._auto.discard("z" + k)
+            er.setEditText(str(z.get("ru") or "-"))
+            ep.setText(str(z.get("pl") or "-"))
+            if ACTPL.to_pl(er.currentText()) == ep.text().strip():
+                self._auto.add("z" + k)
+        self._checks_set(d.get("checks") or ACTPL.default_checks())
+        self.txt_xru.setPlainText(str(d.get("extra_ru") or ""))
+        self.txt_xpl.setPlainText(str(d.get("extra_pl") or ""))
+        self.txt_concl.setPlainText(str(d.get("conclusion_ru") or ACTPL.CONCLUSION_RU))
+        if "kit_in_ru" in d:
+            self.chk_kit_ru.setChecked(bool(d["kit_in_ru"]))
+        self._bad_count()
+
+    def clear_form(self, ask=True, say=True):
+        if not self.form_filled():
+            if say:
+                self.win.show_toast("Форма уже пустая")
+            return
+        if ask and QMessageBox.question(self, "Акт осмотра", "Очистить данные автомобиля, отметки и замечания?\n"
+                                        "Дата, место осмотра и мастер останутся.",
+                                        QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) != QMessageBox.Yes:
+            return
+        self.apply({}, keep_act=True)
+        self._draft_id = ""
+        self._mark_clean()
+        self.ed["brand"].setFocus()
+        if say:
+            self.win.show_toast("✔  Форма очищена — дата, место и мастер на месте")
+
+    # ---------------------------------------------------------- карточка клиента
+    def from_card(self, auto=False):
+        folder = self.win.current_dir() or ""
+        card = SW.card_load(folder, fallback=False) if folder and os.path.isdir(folder) else {}
+        vals = self.card_car(card)
+        n = 0
+        norm = lambda x: re.sub(r"\s+", "", str(x or "")).lower()
+        for k in self.CAR_KEYS:
+            v = vals.get(k, "")
+            if v and norm(self.ed[k].text()) != norm(v):
+                self.ed[k].setText(v)
+                n += 1
+        if vals.get("vin"):
+            self._vin_edited(self.ed["vin"].text())
+        seats = re.sub(r"\D", "", str(card.get("seats") or ""))
+        if seats and self.ed["seats"].text().strip() != seats:
+            self.ed["seats"].setText(seats)
+            n += 1
+        color = str(card.get("color") or "").strip()
+        if color and norm(self.cmb_color.currentText()) != norm(color):
+            self._auto.add("color")
+            self.cmb_color.setEditText(color[:1].upper() + color[1:])
+            n += 1
+        for key, ck in (("fuel", "engine_type"), ("gear", "gearbox"), ("body", "body")):
+            low = str(card.get(ck) or "").lower()
+            hit = next((val for word, val in self.CARD_WORDS[key] if word in low), None) if low else None
+            if hit and self.cmb[key].currentData() != hit:
+                self.cmb[key].setCurrentIndex(self.cmb[key].findData(hit))
+                n += 1
+        who = card.get("fio_short") or card.get("fio") or os.path.basename(folder.rstrip("\\/"))
+        if n:
+            self.win.show_toast(f"✔  Данные автомобиля взяты из карточки клиента: {who}", 3800)
+        elif not auto:
+            self.win.show_toast(("Данные автомобиля уже совпадают с карточкой клиента" if vals
+                                 else "В карточке клиента этой папки нет данных автомобиля")
+                                if card else "В открытой папке нет карточки клиента", 3800)
+        return n
+
+    # ---------------------------------------------------------- черновики
+    def _mark_clean(self):
+        self._clean = json.dumps(self.form_data(), ensure_ascii=False, sort_keys=True)
+
+    def _dirty(self):
+        return self.form_filled() and json.dumps(self.form_data(), ensure_ascii=False, sort_keys=True) != self._clean
+
+    @staticmethod
+    def _draft_title(d):
+        st = d.get("state") or {}
+        car = " ".join(x for x in (str(st.get("brand") or "").strip(), str(st.get("model") or "").strip()) if x)
+        vin = str(st.get("vin") or "").strip()
+        folder = os.path.basename(str(d.get("folder") or "").rstrip("\\/"))
+        try:
+            when = datetime.datetime.fromtimestamp(float(d.get("time") or 0)).strftime("%d.%m %H:%M")
+        except Exception:
+            when = ""
+        return "  ·  ".join([car or "Без автомобиля"] + ([f"…{vin[-6:]}"] if vin else []) + ([folder] if folder else [])
+                            + ([when] if when else []))
+
+    def _drafts_count(self):
+        n = len(act_draft_list("pl"))
+        self.btn_drafts.setText(f" {n}")
+        self.btn_drafts.setVisible(bool(n))
+        return n
+
+    def draft_keep(self, quiet=False):
+        if not self.form_filled():
+            if not quiet:
+                self.win.show_toast("Форма пустая — откладывать нечего")
+            return ""
+        if self._draft_id and not os.path.exists(os.path.join(ACT_DRAFT_DIR, self._draft_id + ".json")):
+            self._draft_id = ""
+        try:
+            self._draft_id = act_draft_save(self._draft_id, {"time": time.time(), "folder": self.win.current_dir() or "",
+                                                             "state": self.form_data()})
+        except Exception as e:
+            QMessageBox.critical(self, "Акт осмотра", f"Не удалось сохранить черновик:\n{e}")
+            return ""
+        self._mark_clean()
+        self._drafts_count()
+        if not quiet:
+            self.win.show_toast("✔  Акт отложен в черновики — продолжить можно в любой момент: кнопка с карандашом рядом", 4500)
+        return self._draft_id
+
+    _ask_unsaved = ActPage._ask_unsaved
+
+    def draft_open(self, did):
+        d = next((x for x in act_draft_list("pl") if x["id"] == did), None)
+        if not d:
+            self._drafts_count()
+            return False
+        if did != self._draft_id and self._dirty():
+            how = self._ask_unsaved()
+            if how == "keep":
+                if not self.draft_keep(quiet=True):
+                    return False
+            elif how != "drop":
+                return False
+        self.apply(d.get("state"))
+        self._draft_id = did
+        self._card_dir = self.win.current_dir() or ""
+        self._mark_clean()
+        self._drafts_count()
+        self.win.show_toast("✔  Черновик открыт — продолжайте заполнение", 3500)
+        return True
+
+    def draft_remove(self, did):
+        ds = act_draft_list("pl")
+        if did is None:
+            if QMessageBox.question(self, "Черновики", f"Удалить все черновики актов ({len(ds)})?",
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+            for d in ds:
+                act_draft_delete(d["id"])
+        else:
+            d = next((x for x in ds if x["id"] == did), None)
+            if not d or QMessageBox.question(self, "Черновики", f"Удалить черновик?\n{self._draft_title(d)}",
+                                             QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+            act_draft_delete(did)
+        if did is None or did == self._draft_id:
+            self._draft_id, self._clean = "", None
+        self._drafts_count()
+        self.win.show_toast("Черновик удалён" if did else "Черновики удалены")
+
+    def drafts_menu(self):
+        ds = act_draft_list("pl")
+        col = self.win._icon_color()
+        m = QMenu(self)
+        for d in ds:
+            a = m.addAction(draw_icon("pen", col), self._draft_title(d) + ("   (открыт)" if d["id"] == self._draft_id else ""),
+                            lambda did=d["id"]: self.draft_open(did))
+            a.setToolTip(f"Папка: {d.get('folder')}" if d.get("folder") else "")
+        if ds:
+            m.addSeparator()
+            sub = m.addMenu(draw_icon("trash", col), "Удалить черновик")
+            for d in ds:
+                sub.addAction(self._draft_title(d), lambda did=d["id"]: self.draft_remove(did))
+            if len(ds) > 1:
+                sub.addSeparator()
+                sub.addAction(draw_icon("trash", col), "Удалить все черновики", lambda: self.draft_remove(None))
+        else:
+            m.addAction("Черновиков пока нет").setEnabled(False)
+        m.setToolTipsVisible(True)
+        self._menu_show(m, self.btn_drafts.mapToGlobal(QPoint(0, self.btn_drafts.height() + 2)))
+
+    # ---------------------------------------------------------- перевод ИИ
+    def _untranslated(self, d=None):
+        """Что написано по-русски, а польского нет: [(подпись, русский текст, куда положить польский)]."""
+        d = d or self.form_data()
+        jobs = []
+        if d["color_ru"] and not d["color_pl"]:
+            jobs.append(("цвет", d["color_ru"], self.ed_color_pl.setText))
+        for k, (er, ep) in self.zone.items():
+            ru, pl = er.currentText().strip(), ep.text().strip()
+            if ru not in ("", "-") and pl in ("", "-"):
+                jobs.append((f"зона {int(k) + 1}", ru, ep.setText))
+        for k, (c, er, ep, _w) in self.chk.items():
+            if c.currentData() == ACTPL.BAD and er.currentText().strip() and not ep.text().strip():
+                si, ri = (int(x) for x in k.split("."))
+                jobs.append((ACTPL.SECTIONS[si][2][ri][1], er.currentText().strip(), ep.setText))
+        if d["extra_ru"] and not d["extra_pl"]:
+            jobs.append(("дополнительная информация", d["extra_ru"], self.txt_xpl.setPlainText))
+        return jobs
+
+    def translate_ai(self):
+        jobs = self._untranslated()
+        if not jobs:
+            self.win.show_toast("Переводить нечего: польский текст есть везде, где он нужен")
+            return
+        if not self.win._ai_ready():
+            return
+
+        def work(status, cancelled):
+            return ACT.ai_translate([j[1] for j in jobs], "pl", AI.chat, status, cancelled)
+
+        def done(res):
+            n = 0
+            for (_cap, _ru, put), t in zip(jobs, res or []):
+                if t:
+                    put(t)
+                    n += 1
+            self.win.show_toast(f"✔  Переведено на польский: {n}. Проверьте перевод перед созданием акта", 4200)
+
+        self.win._ai_run("ИИ переводит замечания на польский", work, done)
+
+    # ---------------------------------------------------------- создание акта
+    def problems(self, d):
+        err, warn = [], []
+        if not d["brand"] or not d["model"]:
+            err.append("впишите марку и модель")
+        if not re.fullmatch(r"\d{1,2}\.\d{1,2}\.\d{4}", d["date"]):
+            err.append("дата — в виде 15.03.2026")
+        if d["time"] and not re.fullmatch(r"\d{1,2}[:.]\d{2}", d["time"]):
+            err.append("время — в виде 13:10")
+        bad = ACTPL.blank_problems(act_pl_path("pl"), act_pl_path("ru"))
+        if bad:
+            err.append("бланки повреждены — перезапустите программу (" + "; ".join(bad[:2]) + ")")
+        v = ACT.vin_problem(d["vin"]) if d["vin"] else "VIN не вписан"
+        if v:
+            warn.append(v)
+        for k in ("year", "mileage"):
+            if not d[k]:
+                warn.append({"year": "не вписан год выпуска", "mileage": "не вписан пробег"}[k])
+        if not d["color_pl"]:
+            warn.append("цвет по-польски не вписан — в оригинале графа останется пустой")
+        left = self._untranslated(d)
+        if left:
+            warn.append("нет польского текста (в оригинал уйдёт пусто): " + ", ".join(j[0] for j in left[:4])
+                        + (" и ещё…" if len(left) > 4 else "") + " — нажмите «Перевести ИИ» или впишите сами")
+        empty = [ACTPL.SECTIONS[int(k.split(".")[0])][2][int(k.split(".")[1])][1] for k, st in d["checks"].items()
+                 if st["state"] == ACTPL.BAD and not st["ru"] and not st["pl"]]
+        if empty:
+            warn.append("«не в норме» без описания: " + ", ".join(empty[:3]) + (" и ещё…" if len(empty) > 3 else ""))
+        if self.master() is None:
+            warn.append("мастер не выбран — подпись и печать придётся поставить вручную")
+        return err, warn
+
+    def make(self):
+        d = self.form_data()
+        err, warn = self.problems(d)
+        if err:
+            QMessageBox.information(self, "Акт осмотра", "Сначала поправьте:\n• " + "\n• ".join(err))
+            return
+        if warn:
+            if QMessageBox.question(self, "Акт осмотра", "Обратите внимание:\n• " + "\n• ".join(warn) +
+                                    "\n\nСоздать акт всё равно?") != QMessageBox.Yes:
+                return
+        d["time"] = d["time"].replace(".", ":")
+        dd, mm, yy = d["date"].split(".")
+        d["date"] = f"{dd.zfill(2)}.{mm.zfill(2)}.{yy}"
+        m = self.master()
+        folder = self.win.current_dir()
+        if not folder or not os.path.isdir(folder):
+            folder = QFileDialog.getExistingDirectory(self, "Куда сохранить акт")
+            if not folder:
+                return
+        dd, mm = (re.findall(r"\d+", d["date"]) + ["", ""])[:2]
+        tail = re.sub(r'[\\/:*?"<>|]+', " ", f"{dd.zfill(2)}.{mm.zfill(2)} {d['brand']} {d['model']}".strip())
+        pl_path = os.path.join(folder, f"(DKS) {tail}.docx")
+        ru_path = os.path.join(folder, f"Перевод инспекции {tail}.docx")
+        for pth in (pl_path, ru_path):
+            if os.path.exists(pth):
+                if QMessageBox.question(self, "Акт осмотра", f"Файл уже есть:\n{os.path.basename(pth)}\n\nЗаменить?") != QMessageBox.Yes:
+                    return
+                break
+        try:
+            ACTPL.fill_pl(act_pl_path("pl"), d, pl_path)
+            ACTPL.fill_ru(act_pl_path("ru"), d, ru_path)
+        except PermissionError:
+            QMessageBox.critical(self, "Акт осмотра", "Файл акта открыт в другой программе (например, в Word). "
+                                 "Закройте его и нажмите «Создать акт» ещё раз.")
+            return
+        except Exception as e:
+            QMessageBox.critical(self, "Акт осмотра", f"Не удалось заполнить бланки:\n{e}")
+            return
+        s = settings_load()
+        s.update(act_pl_place=d["place"], act_pl_address=d["address"], act_pl_owner=d["owner"],
+                 act_pl_kit_ru=bool(d["kit_in_ru"]))
+        if m is not None:
+            s["act_pl_last_master"] = m["name"]
+        settings_save(s)
+        if self._draft_id:
+            act_draft_delete(self._draft_id)
+            self._draft_id = ""
+        self._mark_clean()
+        self._drafts_count()
+        ru_pdf = self.win.act_translation_pdf(ru_path)            # перевод сразу готовым PDF
+        self.win.reload_files()
+        self.win.open_word(pl_path, quiet=True)                  # оригинал → PDF (через Word) и на страницу
+        note = self.win.act_finish({}, m, tag="_pl") if m is not None else "Подпись и печать поставьте вручную."
+        card = dict(d, color_ru=d["color_ru"], fuel_ru=ACTPL.label(ACTPL.FUELS, d["fuel"]),
+                    gear_ru=ACTPL.label(ACTPL.GEARS, d["gear"]), body_ru=ACTPL.label(ACTPL.BODIES, d["body"]))
+        if ActPage.to_card(self, card, folder):
+            note = (note + "  " if note else "") + "Карточка клиента дополнена данными автомобиля."
+        self.win.ai_mode(False)
+        self.win.show_toast(f"✔  Акт создан. {note}", 6500)
+        if ru_pdf:
+            QMessageBox.information(self.win, "Акт осмотра",
+                                    f"Акт готов — два документа:\n\n"
+                                    f"1) Перевод — уже сохранён:\n     {os.path.basename(ru_pdf)}\n\n"
+                                    f"2) Оригинал — открыт на странице: проверьте крестики, поставьте подпись и печать "
+                                    f"на место и сохраните (PDF или «Как скан»).\n\n"
+                                    f"Файлы Word обоих документов лежат в той же папке.")
+        else:
+            QMessageBox.information(self.win, "Акт осмотра",
+                                    f"Оригинал открыт на странице, перевод сохранён в Word:\n"
                                     f"{os.path.basename(ru_path)}\n\n"
                                     "Готовый PDF перевода сделать не удалось (нужен Microsoft Word). "
                                     "Откройте перевод в списке файлов и сохраните его в PDF.")
@@ -18245,7 +19155,7 @@ class MainWindow(QMainWindow):
         """Подсветить в переключателе режим, который сейчас на экране."""
         cur = self.center_stack.currentWidget()
         key = "doc"
-        for k, attr in (("word", "_word_page"), ("act", "_act_page"), ("conv", "_conv_page"), ("calc", "_calc_page"),
+        for k, attr in (("word", "_word_page"), ("act", "_act_page"), ("act", "_act_pl_page"), ("conv", "_conv_page"), ("calc", "_calc_page"),
                         ("calc", "_inst_page"), ("tools", "_tools_page"), ("clients", "_clients_page"),
                         ("ai", "_ai_center_dlg")):
             if cur is not None and cur is getattr(self, attr, None):
@@ -19296,19 +20206,36 @@ class MainWindow(QMainWindow):
     def open_act_page(self):
         """Акт осмотра занимает середину окна, как ИИ и редактор Word."""
         act_kit_ensure()                       # бланки идут с программой; свои можно загрузить кнопкой «Бланки…»
-        pg = getattr(self, "_act_page", None)
-        if pg is None:
-            pg = ActPage(self)
-            self._act_page = pg
-            self.center_stack.addWidget(pg)
+        if settings_load().get("act_form") == "pl" and act_pl_ensure():
+            pg = getattr(self, "_act_pl_page", None)
+            if pg is None:
+                pg = ActPlPage(self)
+                self._act_pl_page = pg
+                self.center_stack.addWidget(pg)
+            else:
+                pg.refresh()
         else:
-            pg.refresh()
+            pg = getattr(self, "_act_page", None)
+            if pg is None:
+                pg = ActPage(self)
+                self._act_page = pg
+                self.center_stack.addWidget(pg)
+            else:
+                pg.refresh()
         if self.view.pen_active():
             self.pen_finish(commit=True)
         self.right_dock.hide()
         self.left_dock.hide()
         self.center_stack.setCurrentWidget(pg)
         self._act_btn_state()
+
+    def act_form_switch(self, form):
+        """Сменили бланк акта (Германия / Польша): запомнить и показать его страницу заполнения."""
+        s = settings_load()
+        if s.get("act_form", "de") != form:
+            s["act_form"] = form
+            settings_save(s)
+        QTimer.singleShot(0, self.open_act_page)
 
     def _act_btn_state(self):
         b = getattr(self, "btn_act", None)
@@ -19398,7 +20325,7 @@ class MainWindow(QMainWindow):
         page.insert_image(fitz.Rect(cx - w_pt / 2, cy - h_pt / 2, cx + w_pt / 2, cy + h_pt / 2),
                           stream=bytes(ba), keep_proportion=False, overlay=True)
 
-    def act_finish(self, d, master):
+    def act_finish(self, d, master, tag=""):
         """Оригинал акта уже открыт: вписать замеры почерком мастера, положить его подпись и печать.
         Возвращает короткую подсказку, что делать дальше."""
         doc = self.doc
@@ -19466,11 +20393,21 @@ class MainWindow(QMainWindow):
             return item
 
         placed = []
+        sign_def, stamp_def = (0.62, 0.82), (0.28, 0.76)
+        if tag:                                  # другой бланк: подпись — на строку «Specjalista», печать — правее
+            try:
+                hit = doc[last].search_for("Specjalista")
+                if hit:
+                    sign_def = ((hit[0].x1 + 14) / pr.width, max(0.0, (hit[0].y0 - 16) / pr.height))
+                    stamp_def = (min(0.75, (hit[0].x1 + 190) / pr.width), max(0.0, (hit[0].y0 - 55) / pr.height))
+            except Exception:
+                pass
         st_ = settings_load()
         ink = act_ink_style(st_)[0] if st_.get("act_ink_all", True) else None     # подпись и печать — той же пастой, что замеры
         sg = master_sign_image(master, 220, ink)
         if sg is not None:
-            put(sg, float(master.get("sign_w") or ACT_SIGN_W), master.get("sign_pos") or (0.62, 0.82), 1.0, "sign")
+            put(sg, float(master.get("sign" + tag + "_w") or master.get("sign_w") or ACT_SIGN_W),
+                master.get("sign" + tag + "_pos") or sign_def, 1.0, "sign" + tag)
             placed.append("подпись")
         if master.get("stamp"):
             ent = next((s for s in lib_load() if os.path.basename(s["file"]) == master["stamp"]), None)
@@ -19479,8 +20416,8 @@ class MainWindow(QMainWindow):
                     st = Image.open(ent["file"]).convert("RGBA")
                     if ink:
                         st = ink_tint(st, ink)
-                    put(st, float(master.get("stamp_w") or ent.get("mm_w") or 40.0),
-                        master.get("stamp_pos") or (0.28, 0.76), 0.9, "stamp")
+                    put(st, float(master.get("stamp" + tag + "_w") or master.get("stamp_w") or ent.get("mm_w") or 40.0),
+                        master.get("stamp" + tag + "_pos") or stamp_def, 0.9, "stamp" + tag)
                     placed.append("печать")
             except Exception:
                 pass

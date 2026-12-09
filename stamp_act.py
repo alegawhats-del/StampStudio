@@ -868,7 +868,7 @@ def ai_translate(texts, to, chat, status=None, cancel=None):
     texts = [str(t) for t in texts]
     if not any(t.strip() for t in texts):
         return list(texts)
-    lang = "русский" if to == "ru" else "немецкий"
+    lang = {"ru": "русский", "pl": "польский"}.get(to, "немецкий")
     ask = f"Переведи на {lang} каждую строку массива:\n" + json.dumps(texts, ensure_ascii=False)
     ans, _prov, _model = chat(AI_SYSTEM, ask, max_tokens=1500, status=status, cancel=cancel)
     m = re.search(r"\[.*\]", ans or "", re.S)
