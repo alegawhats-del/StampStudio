@@ -609,7 +609,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.24.1"
+APP_VERSION = "6.24.2"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon
 APP_TITLE = "Stamp Studio" + (" Canon" if EDITION == "canon" else "")
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
@@ -804,6 +804,43 @@ def draft_delete(did: str):
     try:
         if did:
             os.remove(os.path.join(DRAFT_DIR, did + ".json"))
+    except OSError:
+        pass
+
+
+ACT_DRAFT_DIR = os.path.join(LIB_DIR, "act_drafts")
+
+
+def act_draft_list() -> list:
+    """Черновики акта осмотра — свежие сверху: [{id, title, folder, time, state}]."""
+    out = []
+    try:
+        names = [n for n in os.listdir(ACT_DRAFT_DIR) if n.endswith(".json")]
+    except OSError:
+        return []
+    for n in names:
+        try:
+            with open(os.path.join(ACT_DRAFT_DIR, n), "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict) and isinstance(d.get("state"), dict):
+                d["id"] = n[:-5]
+                out.append(d)
+        except Exception:
+            continue
+    return sorted(out, key=lambda d: d.get("time", 0), reverse=True)
+
+
+def act_draft_save(did: str, data: dict) -> str:
+    os.makedirs(ACT_DRAFT_DIR, exist_ok=True)
+    did = did or datetime.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+    write_json_whole(os.path.join(ACT_DRAFT_DIR, did + ".json"), data)
+    return did
+
+
+def act_draft_delete(did: str):
+    try:
+        if did:
+            os.remove(os.path.join(ACT_DRAFT_DIR, did + ".json"))
     except OSError:
         pass
 
@@ -13116,6 +13153,19 @@ class ActPage(QDialog):
                                  "Они встают поверх того, что сейчас в форме.")
         win._themed_buttons.append((self.btn_card, "datalist", False))
         head.addWidget(self.btn_card)
+        self.btn_draft = QPushButton("В черновик")
+        self.btn_draft.setToolTip("Отложить акт: всё введённое сохранится, и заполнение можно продолжить позже — "
+                                  "даже после закрытия программы.\nОтложенные акты — в кнопке с карандашом рядом.")
+        self.btn_draft.clicked.connect(lambda *_: self.draft_keep())
+        head.addWidget(self.btn_draft)
+        self.btn_drafts = QPushButton(" 0")
+        self.btn_drafts.setIcon(draw_icon("pen", win._icon_color()))
+        self.btn_drafts.setIconSize(QSize(15, 15))
+        self.btn_drafts.setToolTip("Черновики — отложенные акты: выберите — и продолжайте заполнение с того же места")
+        win._themed_buttons.append((self.btn_drafts, "pen", False))
+        self.btn_drafts.clicked.connect(self.drafts_menu)
+        head.addWidget(self.btn_drafts)
+        self._draft_id, self._clean = "", None
         self.btn_ai = QPushButton(" Перевести ИИ")
         self.btn_ai.setToolTip("Перевести через ИИ то, чего нет в словаре программы: значения полей и комментарий")
         self.btn_ai.clicked.connect(self.translate_ai)
@@ -13515,7 +13565,13 @@ class ActPage(QDialog):
         folder = self.win.current_dir() or ""
         if folder != getattr(self, "_card_dir", None):   # новая папка клиента — данные автомобиля из его карточки
             self._card_dir = folder
-            self.from_card(auto=True)                    # в форме мог остаться автомобиль прошлого акта — карточка главнее
+            if self._draft_id and self.form_filled():    # отложенный акт открыт — карточка другой папки его не перетирает
+                pass
+            else:
+                self._draft_id = ""
+                self.from_card(auto=True)
+                self._mark_clean()
+        self._drafts_count()                    # в форме мог остаться автомобиль прошлого акта — карточка главнее
 
     def _load_sections(self):
         while self.tr_lay.count():
@@ -13889,9 +13945,202 @@ class ActPage(QDialog):
                     or self.txt_cde.toPlainText().strip() not in ("", ACT.DEFAULT_COMMENT_DE.strip())
                     or self.ed_start.text().strip() not in ("", "-"))
 
-    def clear_form(self, ask=True):
-        """Форма под следующий автомобиль: номер, дата, мастер и паста остаются."""
+    # ---------------------------------------------------------- черновики
+    @staticmethod
+    def _menu_show(menu, pos):
+        menu.exec(pos)
+
+    def draft_state(self):
+        """Всё введённое в форму — чтобы продолжить заполнение позже."""
+        st = {"ed": {k: e.text() for k, e in self.ed.items()},
+              "number": self.ed_number.text().strip(), "num_manual": bool(self._num_manual),
+              "date": self.ed_date.text().strip(), "master": self.cmb_master.currentText().strip(),
+              "lkp_style": self.cmb_lkp.currentData(), "kind": self.cmb_kind.currentData(),
+              "pairs": {k: [cd.currentText(), cr.currentText()] for k, (cd, cr) in self.pair.items()},
+              "tires": {k: [chk.isChecked(), ed.text()] for k, (chk, ed) in self.tire.items()},
+              "comment_de": self.txt_cde.toPlainText(), "comment_ru": self.txt_cru.toPlainText(),
+              "start": self.ed_start.text(), "lkp": self.board.values(),
+              "sections": {str(idx): te.toPlainText() for idx, orig, te in self._sections
+                           if te.toPlainText().strip() != orig.strip()},
+              "ev": {"on": self.chk_ev.isChecked(), "type": self.cmb_ev.currentData(),
+                     "fields": {k: e.text() for k, e in self.ev.items()}, "plug": self.cmb_plug.currentText(),
+                     "no_faults": self.chk_ev_ok.isChecked(), "text": self.txt_ev.toPlainText(),
+                     "auto": bool(self._ev_auto), "rest_auto": bool(self._ev_rest_auto)}}
+        return st
+
+    def _mark_clean(self):
+        """Запомнить форму как «нечего терять»: то, что подставила программа или уже лежит в черновике."""
+        self._clean = json.dumps(self.draft_state(), ensure_ascii=False, sort_keys=True)
+
+    def _dirty(self):
+        return self.form_filled() and json.dumps(self.draft_state(), ensure_ascii=False, sort_keys=True) != self._clean
+
+    def draft_apply(self, st):
+        """Вернуть форму из черновика."""
+        st = st or {}
+        self.clear_form(ask=False, say=False, force=True)
+        pick = lambda cmb, val: cmb.setCurrentIndex(cmb.findData(val)) if cmb.findData(val) >= 0 else None
+        pick(self.cmb_lkp, st.get("lkp_style"))
+        pick(self.cmb_kind, st.get("kind"))
+        if st.get("date"):
+            self.ed_date.setText(str(st["date"]))
+        i = self.cmb_master.findText(str(st.get("master") or ""))
+        if i >= 0:
+            self.cmb_master.setCurrentIndex(i)
+        self._num_manual = bool(st.get("num_manual")) and bool(st.get("number"))
+        self.ed_number.setText(str(st["number"]) if self._num_manual else str(act_next_number()))
+        for k, v in (st.get("ed") or {}).items():
+            if k in self.ed:
+                self.ed[k].setText(str(v))
+        self._vin_edited(self.ed["vin"].text())
+        ev = st.get("ev") or {}
+        self.chk_ev.setChecked(bool(ev.get("on")))               # сначала тип привода: он сам ставит топливо и тексты
+        pick(self.cmb_ev, ev.get("type"))
+        for k, v in (ev.get("fields") or {}).items():
+            if k in self.ev:
+                self.ev[k].setText(str(v))
+        self.cmb_plug.setEditText(str(ev.get("plug") or ""))
+        self.chk_ev_ok.setChecked(bool(ev.get("no_faults", True)))
+        self._ev_rest_auto = bool(ev.get("rest_auto", True))
+        self._ev_auto = True
+        self._ev_text()
+        if not ev.get("auto", True):
+            self.txt_ev.setPlainText(str(ev.get("text") or ""))
+            self._ev_auto = False
+        self._auto = {}
+        for k, v in (st.get("pairs") or {}).items():
+            if k in self.pair and isinstance(v, (list, tuple)) and len(v) == 2:
+                self._set_pair(self.pair[k][0], str(v[0]))
+                self._set_pair(self.pair[k][1], str(v[1]))
+        for k, v in (st.get("tires") or {}).items():
+            if k in self.tire and isinstance(v, (list, tuple)) and len(v) == 2:
+                self.tire[k][0].setChecked(bool(v[0]))
+                self.tire[k][1].setText(str(v[1]))
+        self.txt_cde.setPlainText(str(st.get("comment_de") or ""))
+        self.txt_cru.setPlainText(str(st.get("comment_ru") or ""))
+        self.ed_start.setText(str(st.get("start") or "-"))
+        self.board.set_values(st.get("lkp") or {})
+        texts = st.get("sections") or {}
+        for idx, orig, te in self._sections:
+            if str(idx) in texts:
+                te.setPlainText(str(texts[str(idx)]))
+
+    def _draft_title(self, d):
+        ed = (d.get("state") or {}).get("ed") or {}
+        car = " ".join(x for x in (str(ed.get("brand") or "").strip(), str(ed.get("model") or "").strip()) if x)
+        vin = str(ed.get("vin") or "").strip()
+        folder = os.path.basename(str(d.get("folder") or "").rstrip("\\/"))
+        try:
+            when = datetime.datetime.fromtimestamp(float(d.get("time") or 0)).strftime("%d.%m %H:%M")
+        except Exception:
+            when = ""
+        parts = [car or "Без автомобиля"] + ([f"…{vin[-6:]}"] if vin else []) + ([folder] if folder else []) + ([when] if when else [])
+        return "  ·  ".join(parts)
+
+    def _drafts_count(self):
+        n = len(act_draft_list())
+        self.btn_drafts.setText(f" {n}")
+        self.btn_drafts.setVisible(bool(n))
+        return n
+
+    def draft_keep(self, quiet=False):
+        """Отложить акт. Открытый черновик перезаписывается, новый — добавляется в список."""
         if not self.form_filled():
+            if not quiet:
+                self.win.show_toast("Форма пустая — откладывать нечего")
+            return ""
+        if self._draft_id and not os.path.exists(os.path.join(ACT_DRAFT_DIR, self._draft_id + ".json")):
+            self._draft_id = ""                          # черновик удалили — сохранится новым
+        try:
+            self._draft_id = act_draft_save(self._draft_id, {"time": time.time(), "folder": self.win.current_dir() or "",
+                                                             "state": self.draft_state()})
+        except Exception as e:
+            QMessageBox.critical(self, "Акт осмотра", f"Не удалось сохранить черновик:\n{e}")
+            return ""
+        self._mark_clean()
+        self._drafts_count()
+        if not quiet:
+            self.win.show_toast("✔  Акт отложен в черновики — продолжить можно в любой момент: кнопка с карандашом рядом", 4500)
+        return self._draft_id
+
+    def _ask_unsaved(self):
+        """Что делать с несохранённой формой: 'keep' — в черновик, 'drop' — не сохранять, '' — отмена."""
+        box = QMessageBox(self)
+        box.setWindowTitle("Акт осмотра")
+        box.setIcon(QMessageBox.Question)
+        box.setText("В форме есть данные, которых нет в черновиках.\nСохранить их в черновик?")
+        b_keep = box.addButton("В черновик", QMessageBox.AcceptRole)
+        b_drop = box.addButton("Не сохранять", QMessageBox.DestructiveRole)
+        box.addButton("Отмена", QMessageBox.RejectRole)
+        box.exec()
+        return "keep" if box.clickedButton() is b_keep else ("drop" if box.clickedButton() is b_drop else "")
+
+    def draft_open(self, did):
+        d = next((x for x in act_draft_list() if x["id"] == did), None)
+        if not d:
+            self._drafts_count()
+            return False
+        if did != self._draft_id and self._dirty():
+            how = self._ask_unsaved()
+            if how == "keep":
+                if not self.draft_keep(quiet=True):
+                    return False
+            elif how != "drop":
+                return False
+        if not self._sections and act_kit_ready():
+            self._load_sections()
+        self.draft_apply(d.get("state"))
+        self._draft_id = did
+        self._card_dir = self.win.current_dir() or ""
+        self._mark_clean()
+        self._drafts_count()
+        self.win.show_toast("✔  Черновик открыт — продолжайте заполнение", 3500)
+        return True
+
+    def draft_remove(self, did):
+        ds = act_draft_list()
+        if did is None:
+            if QMessageBox.question(self, "Черновики", f"Удалить все черновики актов ({len(ds)})?",
+                                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+            for d in ds:
+                act_draft_delete(d["id"])
+        else:
+            d = next((x for x in ds if x["id"] == did), None)
+            if not d or QMessageBox.question(self, "Черновики", f"Удалить черновик?\n{self._draft_title(d)}",
+                                             QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+            act_draft_delete(did)
+        if did is None or did == self._draft_id:
+            self._draft_id = ""
+            self._clean = None
+        self._drafts_count()
+        self.win.show_toast("Черновик удалён" if did else "Черновики удалены")
+
+    def drafts_menu(self):
+        ds = act_draft_list()
+        col = self.win._icon_color()
+        m = QMenu(self)
+        for d in ds:
+            a = m.addAction(draw_icon("pen", col), self._draft_title(d) + ("   (открыт)" if d["id"] == self._draft_id else ""),
+                            lambda did=d["id"]: self.draft_open(did))
+            a.setToolTip(f"Папка: {d.get('folder')}" if d.get("folder") else "")
+        if ds:
+            m.addSeparator()
+            sub = m.addMenu(draw_icon("trash", col), "Удалить черновик")
+            for d in ds:
+                sub.addAction(self._draft_title(d), lambda did=d["id"]: self.draft_remove(did))
+            if len(ds) > 1:
+                sub.addSeparator()
+                sub.addAction(draw_icon("trash", col), "Удалить все черновики", lambda: self.draft_remove(None))
+        else:
+            m.addAction("Черновиков пока нет").setEnabled(False)
+        m.setToolTipsVisible(True)
+        self._menu_show(m, self.btn_drafts.mapToGlobal(QPoint(0, self.btn_drafts.height() + 2)))
+
+    def clear_form(self, ask=True, say=True, force=False):
+        """Форма под следующий автомобиль: номер, дата, мастер и паста остаются."""
+        if not self.form_filled() and not force:
             self.win.show_toast("Форма уже пустая")
             return
         if ask and QMessageBox.question(self, "Акт осмотра", "Очистить данные автомобиля, замеры и комментарий?\n"
@@ -13912,8 +14161,14 @@ class ActPage(QDialog):
         self.txt_cde.setPlainText(ACT.DEFAULT_COMMENT_DE)
         self.ed_start.setText("-")
         self.board.set_values({})
+        for idx, orig, te in self._sections:             # правленые тексты перевода — к исходным
+            if te.toPlainText() != orig:
+                te.setPlainText(orig)
+        self._draft_id = ""
+        self._mark_clean()
         self.ed["brand"].setFocus()
-        self.win.show_toast("✔  Форма очищена — номер, дата и мастер на месте")
+        if say:
+            self.win.show_toast("✔  Форма очищена — номер, дата и мастер на месте")
 
     def form_data(self):
         d = {k: e.text().strip() for k, e in self.ed.items()}
@@ -14153,6 +14408,11 @@ class ActPage(QDialog):
         if not manual:
             act_set_last(got)
         self._num_manual = False
+        if self._draft_id:
+            act_draft_delete(self._draft_id)
+            self._draft_id = ""
+        self._mark_clean()
+        self._drafts_count()
         self._dict_learn(d)
         s = settings_load()
         s["act_last_master"] = m["name"]
