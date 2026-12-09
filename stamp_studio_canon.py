@@ -609,7 +609,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.24.0"
+APP_VERSION = "6.24.1"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon
 APP_TITLE = "Stamp Studio" + (" Canon" if EDITION == "canon" else "")
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
@@ -10987,6 +10987,8 @@ class WordFillPage(QDialog):
                 if not key:                              # числа из основного договора: год, объём, пробег
                     if re.search(r"hubraum", lab):
                         key = "de_volume"
+                    elif re.search(r"sitzpl", lab):       # число мест — из акта осмотра (через карточку клиента)
+                        key = "seats"
                     elif re.search(r"kilometer|laufleistung", lab):
                         key = "de_km"
                     elif re.search(r"herstellungsjahr|baujahr|erstzulassung", lab) or re.search(r"\d{2}/\d{0,2}\s*$", low):
@@ -13797,6 +13799,9 @@ class ActPage(QDialog):
                              ("gearbox", d.get("gear_ru", "")), ("body", d.get("body_ru", ""))):
                 if val and not str(card.get(key) or "").strip():
                     new[key] = val
+            seats = re.sub(r"\D", "", str(d.get("seats", "")))
+            if seats and str(card.get("seats") or "").strip() != seats:     # число мест знает только акт — оно и главное
+                new["seats"] = seats
             if new:
                 card.update(new)
                 SW.card_save(folder, card)

@@ -1047,10 +1047,11 @@ KEYS = (("fio", "ФИО клиента"), ("fio_short", "Фамилия И. О."
         ("doc_no", "Номер этого документа"))
 KEY_TITLES = dict(KEYS)
 KEY_TITLES["engine_combo"] = "Объём / тип двигателя"
+KEY_TITLES["seats"] = "Количество мест"
 CARD_GROUPS = (("Клиент", ("fio", "passport", "passport_issued", "address", "birth", "phone", "phone2", "email", "city")),
                ("Договор", ("contract_no", "contract_date")),
-               ("Автомобиль", ("car", "year", "mileage", "engine_volume", "engine_type", "gearbox", "body", "color",
-                               "interior", "vin", "weight")),
+               ("Автомобиль", ("car", "year", "mileage", "engine_volume", "engine_type", "gearbox", "body", "seats",
+                               "color", "interior", "vin", "weight")),
                ("Доставка и деньги", ("delivery_address", "sum_delivery", "sum_customs", "sum_car", "sum_fee",
                                       "sum_total", "sum_invoice")))
 CARD_KEYS = tuple(k for _g, ks in CARD_GROUPS for k in ks)
