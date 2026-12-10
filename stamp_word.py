@@ -355,11 +355,42 @@ class Field:
         return value
 
 
+RE_TORN = re.compile(r"^\s*предусмотренн\w*\s+(?:п\.|пункт)", re.I)
+
+
+def join_torn(doc) -> int:
+    """Оторвавшийся хвост фразы возвращается в свою строку: «…за исключением гарантийных случаев,» +
+    «предусмотренных п. 6.6 настоящего Договора» отдельным пунктом списка → одна строка. Сколько склеено."""
+    T = P[:-1] + "t"
+    R = P[:-1] + "r"
+    text = lambda p: "".join(t.text or "" for t in p.iter(T))
+    n = 0
+    for cur in list(doc.element.body.iter(P)):
+        prev = cur.getprevious()
+        if prev is None or prev.tag != P or not RE_TORN.match(text(cur)):
+            continue
+        head = text(prev)
+        if not head.rstrip().endswith(","):
+            continue
+        runs = [ch for ch in cur if ch.tag != P[:-1] + "pPr"]
+        if not head.endswith((" ", "\u00a0")):
+            first = next((t for r in runs for t in r.iter(T) if t.text), None)
+            if first is not None:
+                first.text = " " + first.text.lstrip()
+                first.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+        for ch in runs:
+            prev.append(ch)
+        cur.getparent().remove(cur)
+        n += 1
+    return n
+
+
 class WordDoc:
     def __init__(self, path):
         import docx                                   # python-docx (lxml): сохраняет файл без потерь
         self.path = path
         self.doc = docx.Document(path)
+        self.joined = join_torn(self.doc)             # оторвавшиеся хвосты фраз — обратно в строку
         self.pars = [p for p in self.doc.element.body.iter(P)]
         self.zones = []                               # [(название, элемент, [номера абзацев])] — колонтитулы
         seen = set()
