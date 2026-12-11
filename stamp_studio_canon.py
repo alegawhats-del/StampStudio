@@ -49,8 +49,10 @@ from PySide6.QtGui import (QTextCursor, QTextCharFormat, QTextBlockFormat, QText
 from PySide6.QtCore import QFile
 from PySide6.QtGui import QShortcut
 import datetime
+import math
 import re
 from decimal import Decimal
+from PySide6.QtWidgets import QGraphicsItem
 import stamp_ai as AI
 import stamp_word as SW
 import stamp_cloud as CLOUD
@@ -610,7 +612,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.25.2"
+APP_VERSION = "6.25.3"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon
 APP_TITLE = "Stamp Studio" + (" Canon" if EDITION == "canon" else "")
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
@@ -1553,25 +1555,114 @@ def pen_dense_points(pts):
                         (pts[0][2] + pts[1][2]) / 2), pts[1]]
         n = 3
 
-    def mid(a, b):
-        return ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2)
-
     out = [pts[0]]
     start = pts[0]
     for i in range(1, n - 1):
         ctrl = pts[i]
-        end = mid(pts[i], pts[i + 1]) if i < n - 2 else pts[n - 1]
-        length = (abs(ctrl[0] - start[0]) + abs(ctrl[1] - start[1])
-                  + abs(end[0] - ctrl[0]) + abs(end[1] - ctrl[1]))
-        steps = max(2, int(length / 0.7))
-        for s in range(1, steps + 1):
-            t = s / steps
-            a, b, c = (1 - t) ** 2, 2 * (1 - t) * t, t * t
-            out.append((a * start[0] + b * ctrl[0] + c * end[0],
-                        a * start[1] + b * ctrl[1] + c * end[1],
-                        a * start[2] + b * ctrl[2] + c * end[2]))
+        end = _pen_mid(pts[i], pts[i + 1]) if i < n - 2 else pts[n - 1]
+        _pen_quad(out, start, ctrl, end)
         start = end
     return out
+
+
+def _pen_mid(a, b):
+    return ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2)
+
+
+def _pen_quad(out, start, ctrl, end):
+    """Квадратичная кривая start → end с шагом около 0.7 px — точки добавляются в out."""
+    length = (abs(ctrl[0] - start[0]) + abs(ctrl[1] - start[1])
+              + abs(end[0] - ctrl[0]) + abs(end[1] - ctrl[1]))
+    steps = max(2, int(length / 0.7))
+    for s in range(1, steps + 1):
+        t = s / steps
+        a, b, c = (1 - t) ** 2, 2 * (1 - t) * t, t * t
+        out.append((a * start[0] + b * ctrl[0] + c * end[0],
+                    a * start[1] + b * ctrl[1] + c * end[1],
+                    a * start[2] + b * ctrl[2] + c * end[2]))
+
+
+def pen_dense_live(st):
+    """Кривая штриха, который ещё рисуется: готовая часть считается один раз, заново — только хвост.
+    Даёт то же, что pen_dense_points, но не пересчитывает весь штрих на каждое движение руки."""
+    pts = st["pts"]
+    n = len(pts)
+    if n < 5:
+        return pen_dense_points(pts)
+    cache = st.get("_live")
+    if cache is None or cache[3] is not pts or cache[0] > n - 2:
+        cache = st["_live"] = [1, [pts[0]], pts[0], pts]
+    i, out, start = cache[0], cache[1], cache[2]
+    while i <= n - 3:                                   # эти куски больше не меняются
+        end = _pen_mid(pts[i], pts[i + 1])
+        _pen_quad(out, start, pts[i], end)
+        start = end
+        i += 1
+    cache[0], cache[2] = i, start
+    tail = []
+    _pen_quad(tail, start, pts[n - 2], pts[n - 1])
+    return out + tail
+
+
+class LazyBrush:
+    """Перо тянется к руке с лёгким отставанием — так линия выходит ровной.
+    Отставание считается по времени, а не по числу событий мыши: компьютер может присылать
+    положение руки то чаще, то реже (перо, мышь, занятая программа), а линия от этого не меняется.
+    Между двумя положениями рука считается идущей по прямой — перо проходит этот путь мелкими шагами."""
+    TICK = 0.008                                          # «шаг» плавности — 8 мс, обычная частота мыши
+
+    def __init__(self, x, y, follow, step=0.35, t=None):
+        self.bx = self.tx = float(x)
+        self.by = self.ty = float(y)
+        self.follow = max(0.02, min(1.0, float(follow)))  # доля пути за один шаг: 1 — без отставания
+        self.step = step                                  # точки ближе этого не записываются
+        self.t = time.perf_counter() if t is None else t
+        self.speed = 0.0                                  # скорость руки, точек/с (сглаженная)
+        self.lx, self.ly = self.bx, self.by
+
+    def _emit(self, out, x, y, force=False):
+        if force or abs(x - self.lx) + abs(y - self.ly) >= self.step:
+            out.append((x, y, self.speed))
+            self.lx, self.ly = x, y
+
+    def move(self, x, y, t=None):
+        """Рука пришла в (x, y). Возвращает новые точки пера: [(x, y, скорость руки)]."""
+        now = time.perf_counter() if t is None else t
+        dt = min(0.25, max(0.001, now - self.t))
+        self.t = now
+        ox, oy = self.tx, self.ty
+        x, y = float(x), float(y)
+        dist = math.hypot(x - ox, y - oy)
+        self.speed += (dist / dt - self.speed) * min(1.0, dt / 0.03)
+        self.tx, self.ty = x, y
+        out = []
+        if self.follow >= 0.999:                          # без плавности — точно за рукой
+            self.bx, self.by = x, y
+            self._emit(out, x, y)
+            return out
+        n = max(1, min(96, int(math.ceil(max(dist / 1.5, dt / self.TICK)))))
+        a = 1.0 - (1.0 - self.follow) ** ((dt / n) / self.TICK)
+        for j in range(1, n + 1):
+            gx, gy = ox + (x - ox) * j / n, oy + (y - oy) * j / n
+            self.bx += (gx - self.bx) * a
+            self.by += (gy - self.by) * a
+            self._emit(out, self.bx, self.by)
+        return out
+
+    def finish(self):
+        """Рука оторвалась: перо доходит до места, где она остановилась."""
+        out = []
+        a = max(self.follow, 0.35)
+        for _ in range(40):
+            if abs(self.tx - self.bx) + abs(self.ty - self.by) < 0.05:
+                break
+            self.bx += (self.tx - self.bx) * a
+            self.by += (self.ty - self.by) * a
+            self._emit(out, self.bx, self.by)
+        if abs(self.tx - self.lx) + abs(self.ty - self.ly) > 1e-6:
+            self.bx, self.by = self.tx, self.ty
+            self._emit(out, self.tx, self.ty, force=True)
+        return out
 
 
 def pen_natural_ends(dense, raw):
@@ -1628,14 +1719,37 @@ def pen_natural_ends(dense, raw):
     return out, alpha
 
 
-def pen_paint_strokes(painter, strokes, color):
-    """Нарисовать штрихи переменной толщины (как шариковая ручка)."""
+def pen_stroke_rect(st, dense=None):
+    """Прямоугольник, который занимает штрих (с запасом на толщину)."""
+    dense = dense or st.get("dense") or pen_dense_points(st["pts"])
+    if not dense:
+        return QRectF()
+    key = (id(dense), len(dense))
+    bb = st.get("_bb")
+    if bb is not None and bb[0] == key:
+        return bb[1]
+    xs = [q[0] for q in dense]
+    ys = [q[1] for q in dense]
+    m = max(q[2] for q in dense) + 2.0
+    r = QRectF(min(xs) - m, min(ys) - m, max(xs) - min(xs) + 2 * m, max(ys) - min(ys) + 2 * m)
+    if st.get("dense") is dense:
+        st["_bb"] = (key, r)
+    return r
+
+
+def pen_paint_strokes(painter, strokes, color, clip=None):
+    """Нарисовать штрихи переменной толщины (как шариковая ручка).
+    clip — обновляемый кусок: штрихи и отрезки вне его не рисуются (быстро при любом числе штрихов)."""
     r, g, b = color
     painter.setRenderHint(QPainter.Antialiasing, True)
     col = QColor(r, g, b, 238)
+    if clip is not None and (clip.isNull() or clip.isEmpty()):
+        clip = None
     for st in strokes:
-        dense = st.get("dense") or pen_dense_points(st["pts"])
+        dense = st.get("dense") or pen_dense_live(st)
         if not dense:
+            continue
+        if clip is not None and not clip.intersects(pen_stroke_rect(st, dense)):
             continue
         if len(dense) == 1:
             x, y, w = dense[0]
@@ -1650,7 +1764,14 @@ def pen_paint_strokes(painter, strokes, color):
         alpha = st.get("alpha")
         if alpha is not None and len(alpha) != len(dense):
             alpha = None
+        if clip is not None:
+            cl, ct, cr, cb = clip.left(), clip.top(), clip.right(), clip.bottom()
         for i, (x, y, w) in enumerate(dense[1:], 1):
+            if clip is not None:
+                m = w + 1.5
+                if (max(px, x) < cl - m or min(px, x) > cr + m or max(py, y) < ct - m or min(py, y) > cb + m):
+                    px, py, pw = x, y, w
+                    continue
             pen.setWidthF(max(0.2, (pw + w) / 2))
             if alpha is not None:
                 col.setAlpha(int(238 * alpha[i]))
@@ -1670,12 +1791,16 @@ class PenLayer(QGraphicsObject):
         self.strokes = []
         self.color = PEN_INKS[0][1]
         self.setZValue(50)
+        self.setFlag(QGraphicsItem.ItemUsesExtendedStyleOption, True)   # знать, какой кусок перерисовать
 
     def boundingRect(self):
         return self._rect
 
     def paint(self, painter, option, widget=None):
-        pen_paint_strokes(painter, self.strokes, self.color)
+        clip = QRectF(option.exposedRect) if option is not None else None
+        if clip is not None and clip.contains(self._rect):
+            clip = None
+        pen_paint_strokes(painter, self.strokes, self.color, clip)
 
 
 class PenBar(QFrame):
@@ -1902,7 +2027,30 @@ class EditorView(QGraphicsView):
         return self.pen_layer is not None
 
     def _pen_scene_pos(self, event):
-        return self.mapToScene(event.position().toPoint())
+        """Положение пера на странице — с долями точки: перо и мышь дают их, округлять нельзя
+        (при уменьшенной странице или масштабе экрана 125–150 % линия иначе идёт ступеньками)."""
+        inv, ok = self.viewportTransform().inverted()
+        return inv.map(event.position()) if ok else self.mapToScene(event.position().toPoint())
+
+    @staticmethod
+    def _pen_time(event):
+        try:
+            ts = int(event.timestamp())
+        except Exception:
+            ts = 0
+        return ts / 1000.0 if ts > 0 else time.perf_counter()
+
+    def _pen_dirty(self, pts, extra=None):
+        """Перерисовать только кусок вокруг новых точек — не всю страницу со всеми штрихами."""
+        if not pts:
+            return
+        xs = [q[0] for q in pts]
+        ys = [q[1] for q in pts]
+        m = 3.0 * max(q[2] for q in pts) + 6.0
+        r = QRectF(min(xs) - m, min(ys) - m, max(xs) - min(xs) + 2 * m, max(ys) - min(ys) + 2 * m)
+        if extra is not None:
+            r = r.united(extra)
+        self.pen_layer.update(r)
 
     def mousePressEvent(self, event):
         if not self.pen_active():
@@ -1910,13 +2058,11 @@ class EditorView(QGraphicsView):
         if event.button() != Qt.LeftButton:
             return
         p = self._pen_scene_pos(event)
-        self._pen_brush = (p.x(), p.y())
-        self._pen_target = (p.x(), p.y())
-        self._pen_t = time.time()
         self._pen_w = self.pen_bar.width_px()
+        self._pen_lazy = LazyBrush(p.x(), p.y(), 1.0 - 0.9 * self.pen_bar.smooth(), t=self._pen_time(event))
         self._pen_stroke = {"pts": [(p.x(), p.y(), self._pen_w)], "dense": None}
         self.pen_layer.strokes.append(self._pen_stroke)
-        self.pen_layer.update()
+        self._pen_dirty(self._pen_stroke["pts"])
         event.accept()
 
     def mouseMoveEvent(self, event):
@@ -1926,50 +2072,38 @@ class EditorView(QGraphicsView):
         if st is None or not (event.buttons() & Qt.LeftButton):
             return
         p = self._pen_scene_pos(event)
-        self._pen_target = (p.x(), p.y())
-        self._pen_advance(st, finishing=False)
+        self._pen_advance(st, self._pen_lazy.move(p.x(), p.y(), self._pen_time(event)))
         event.accept()
 
-    def _pen_advance(self, st, finishing):
-        """«Ленивая кисть»: перо тянется к мыши; чем больше плавность, тем сильнее отстаёт."""
-        smooth = self.pen_bar.smooth()
-        alpha = 1.0 - 0.9 * smooth                    # доля пути за одно событие
+    def _pen_advance(self, st, moved):
+        """«Ленивая кисть»: перо тянется к руке; чем больше плавность, тем сильнее отстаёт.
+        Толщина: быстро — тоньше, медленно — жирнее (как у шариковой ручки)."""
+        if not moved:
+            return
         base = self.pen_bar.width_px()
-        bx, by = self._pen_brush
-        tx, ty = self._pen_target
-        steps = 1 if not finishing else 14
-        for _ in range(steps):
-            a = alpha if not finishing else max(alpha, 0.35)
-            nx, ny = bx + (tx - bx) * a, by + (ty - by) * a
-            dist = ((nx - bx) ** 2 + (ny - by) ** 2) ** 0.5
-            if dist < 0.35:
-                if finishing:
-                    break
-                continue
-            now = time.time()
-            dt = max(0.004, now - self._pen_t)
-            self._pen_t = now
-            speed = dist / dt / PREVIEW_DPI * 25.4        # мм/с
-            # быстро — тоньше, медленно — жирнее (как у шариковой ручки)
-            k = 1.18 - 0.5 * min(1.0, speed / 320.0)
-            w = self._pen_w + (base * k - self._pen_w) * 0.35
-            self._pen_w = w
-            st["pts"].append((nx, ny, w))
-            bx, by = nx, ny
-        self._pen_brush = (bx, by)
+        tail = st["pts"][-3:]                        # меняется кривая от середины предпоследнего отрезка
+        new = []
+        for nx, ny, speed in moved:
+            mm_s = speed / PREVIEW_DPI * 25.4
+            k = 1.18 - 0.5 * min(1.0, mm_s / 320.0)
+            self._pen_w += (base * k - self._pen_w) * 0.2
+            new.append((nx, ny, self._pen_w))
+        st["pts"].extend(new)
         st["dense"] = None
-        self.pen_layer.update()
+        self._pen_dirty(tail + new)
 
     def mouseReleaseEvent(self, event):
         if not self.pen_active():
             return super().mouseReleaseEvent(event)
         st = getattr(self, "_pen_stroke", None)
         if st is not None:
-            self._pen_advance(st, finishing=True)
+            before = pen_stroke_rect(st, pen_dense_points(st["pts"]))
+            self._pen_advance(st, self._pen_lazy.finish())
             last = st["pts"][-1]
             st["pts"].append((last[0], last[1], last[2] * 0.7))    # перо отрывается — хвостик тоньше
             st["dense"], st["alpha"] = pen_natural_ends(pen_dense_points(st["pts"]), st["pts"])
-            self.pen_layer.update()
+            st.pop("_live", None)
+            self.pen_layer.update(before.united(pen_stroke_rect(st)))
         self._pen_stroke = None
         event.accept()
 
@@ -12828,24 +12962,28 @@ class GlyphPad(QWidget):
             return
         if e.button() == Qt.LeftButton:
             H = self.height()
-            self._cur = [(e.position().x() / H, e.position().y() / H)]
+            x, y = e.position().x(), e.position().y()
+            self._lazy = LazyBrush(x, y, 1.0 - 0.8 * float(self.SMOOTH), step=1.5, t=EditorView._pen_time(e))
+            self._cur = [(x / H, y / H)]
             self.strokes.append(self._cur)
+            self.update()
+
+    def _take(self, moved):
+        H = self.height()
+        for x, y, _v in moved:
+            self._cur.append((x / H, y / H))
+        if moved:
             self.update()
 
     def mouseMoveEvent(self, e):
         if self._cur is None:
             return
-        H = self.height()
-        x, y = e.position().x() / H, e.position().y() / H
-        lx, ly = self._cur[-1]
-        k = 1.0 - 0.8 * float(self.SMOOTH)                  # плавность: линия идёт за рукой с лёгким отставанием
-        x, y = lx + (x - lx) * k, ly + (y - ly) * k
-        if abs(x - lx) * H + abs(y - ly) * H >= 1.5:
-            self._cur.append((x, y))
-            self.update()
+        # плавность: линия идёт за рукой с лёгким отставанием — одинаковым при любой частоте мыши и пера
+        self._take(self._lazy.move(e.position().x(), e.position().y(), EditorView._pen_time(e)))
 
     def mouseReleaseEvent(self, e):
         if self._cur is not None:
+            self._take(self._lazy.finish())                # конец линии — там, где рука остановилась
             self._cur = None
             self.changed.emit()
 
