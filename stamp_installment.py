@@ -235,8 +235,18 @@ def build_docx(template, data, res, out_path):
         if t.startswith("Приложение №") and "к Договору" in t:
             m = re.match(r"(Приложение № \d+)", t)
             date = str(data.get("contract_date") or "").strip()
-            _set_par(p, f"{m.group(1) if m else 'Приложение № 2'} к Договору № {data.get('contract_no') or '____'} от "
+            app = str(data.get("app") or "").strip() or (m.group(1) if m else 'Приложение № 2')
+            _set_par(p, f"{app} к Договору № {data.get('contract_no') or '____'} от "
                         + (f"{date} года" if date else "«__» ________ 20__ года"))
+        elif t.startswith("Главный бухгалтер") and str(data.get("accountant") or "").strip():
+            runs = list(p.runs)
+            if len(runs) >= 2:                            # «Главный бухгалтер » + фамилия … + «____» — меняется только фамилия
+                line = next((k for k in range(len(runs) - 1, 0, -1) if set(runs[k].text.strip()) == {"_"}), len(runs))
+                runs[1].text = str(data["accountant"]).strip()
+                for r in runs[2:line]:
+                    r.text = ""
+                if line < len(runs) and not runs[line].text.startswith(" "):
+                    runs[line].text = " " + runs[line].text
         elif t.startswith("Стоимость транспортного средства"):
             _set_par(p, f"Стоимость транспортного средства составляет {num(data.get('cost'))} российских рублей."
                      if num(data.get("cost")) else "")

@@ -310,7 +310,8 @@ RE_DATE_SET = re.compile(r"«\s*(\d{1,2})\s*»\s*(" + "|".join(MONTHS) + r")\s*(
 RE_DATE_LINE = re.compile(r"^(г\.\s*\S.*?\S)(\s{8,})(«[^»]{1,4}»\s+\S+\s+\d{4}\s+года)(\s*)$")
 LINE_BREAK = " "                                  # перенос строки внутри абзаца (в файле — <w:br/>)
 RE_INITIALS = re.compile(r"[А-ЯЁ][а-яё]+\s+[А-ЯЁ]\.\s?[А-ЯЁ]\.")
-PRIVATE = False                 # Stamp Studio Private: правила для её собственных шаблонов (у основной версии и Canon выключены)
+PRIVATE = False
+RE_SIDE = re.compile(r"(Исполнитель|Заказчик|Продавец|Покупатель|Поставщик|Плательщик|Агент|Принципал)\s*:", re.I)                 # Stamp Studio Private: правила для её собственных шаблонов (у основной версии и Canon выключены)
 # образцы в шаблонах Private: имя заглавными, номер договора без букв («№ 000»)
 DUMMY_PATTERNS_PRIVATE = (
     ("ФИО", r"ИВАНОВ(?:А)? ИВАН(?:А)? ИВАНОВИЧ(?:А)?"),
@@ -703,7 +704,9 @@ class WordDoc:
                 if ctx and len(before) < 3 and len(ctx) <= 60:
                     label = re.sub(r"^\d+\.?\s+", "", ctx) + " " + label
                 out.append(Field("blank", i, m.start(), m.end(), label))
-            if cell_pars and len(text.strip()) <= 42 and text.rstrip().endswith(":") and not text.strip().isupper():
+            if PRIVATE and cell_pars and RE_SIDE.fullmatch(text.strip()):
+                pass                                   # «Исполнитель:» / «Заказчик:» над подписями — заголовок, не поле
+            elif cell_pars and len(text.strip()) <= 42 and text.rstrip().endswith(":") and not text.strip().isupper():
                 out.append(Field("tail", i, len(text.rstrip()), len(text), text.strip()))
             elif (not any(f.par == i for f in out) and idx >= 1 and 2 <= n <= 4 and idx == n - 1 and len(cell_pars) == 1
                   and len(text) <= 120 and guess_label(ctx) and re.match(r"^\d+\.?\s", ctx + " ")

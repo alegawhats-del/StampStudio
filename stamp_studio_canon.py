@@ -612,7 +612,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.26.2"
+APP_VERSION = "6.26.3"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon, private — из main (tools/make_private.py)
 EDITION_NAMES = {"canon": "Canon", "private": "Private"}  # private — своя версия для одного менеджера (на основе main)
 APP_TITLE = "Stamp Studio" + (" " + EDITION_NAMES[EDITION] if EDITION in EDITION_NAMES else "")
@@ -776,6 +776,7 @@ def cloud_uri():
 
 # ---------------------------------------------------------------- шаблоны документов Word
 TPL_DIR = os.path.join(LIB_DIR, "templates")
+RE_RU_ADDR = re.compile(r"\s*(Россия|Российская|РФ\b)", re.I)
 
 
 DRAFT_DIR = os.path.join(LIB_DIR, "drafts")
@@ -900,6 +901,19 @@ def tpl_companies() -> list:
     except Exception:
         return []
     return [(n, set(names)) for n, names in getattr(stamp_tpl_kit_private, "COMPANIES", ())]
+
+
+def tpl_company_extra(what) -> dict:
+    """Private: своё у компании открытой вкладки в общих бланках ({} — у первой компании и в других редакциях)."""
+    comps = tpl_companies()
+    if not comps:
+        return {}
+    cur = settings_load().get("tpl_company_tab") or comps[0][0]
+    try:
+        import stamp_tpl_kit_private
+        return dict((getattr(stamp_tpl_kit_private, "EXTRA", {}).get(cur) or {}).get(what) or {})
+    except Exception:
+        return {}
 
 
 def tpl_company_of(path, comps, st=None) -> str:
@@ -11586,8 +11600,10 @@ class WordFillPage(QDialog):
                 val = re.sub(r"\s*00 коп\.\s*$", "", SW.money_cell(str(val)))
             if val and r.get("de"):
                 val = self._de_text(r, val)
+            if val and EDITION == "private" and r["key"] == "delivery_address" and not RE_RU_ADDR.match(str(val)):
+                val = "Россия, " + str(val).strip()          # Private: доставка — всегда в Россию
             stock = r["key"] == "delivery_address" and r["edit"].text().strip() in (str(r.get("sample") or "").strip(),
-                                                                                   "Россия, г. Москва")
+                                                                                   "Россия, г. Москва", "Россия,")
             if val and (not r["edit"].text().strip() or r["auto"] or stock or (not only_empty)):     # «Россия, г. Москва» из бланка — не ввод
                 r["edit"].setText(val)
                 r["auto"] = True
@@ -11601,10 +11617,36 @@ class WordFillPage(QDialog):
                     r["edit"].setText(val)
                     r["auto"] = True
                     self._write(r, val)
+        if EDITION == "private":                        # «Россия, » уже стоит — менеджер дописывает только город и улицу
+            for r in self.rows:
+                if r["key"] == "delivery_address" and r["edit"] is not None and not r["edit"].text().strip():
+                    r["edit"].setText("Россия, ")
+                    r["auto"] = True
+                    self._write(r, "Россия, ")
         self._phone_sync()
         self._recalc()
         self._count()
         return n
+
+    def _car_from_total(self):
+        """Private: вписали общую стоимость и растаможку — стоимость автомобиля = общая − растаможка − услуги исполнителя."""
+        by = {}
+        for r in self.rows:
+            if r["kind"] == "sum" and r["edit"] is not None and r["key"] in ("sum_total", "sum_customs", "sum_car", "sum_fee"):
+                by.setdefault(r["key"], r)
+        tot, cus, car = by.get("sum_total"), by.get("sum_customs"), by.get("sum_car")
+        if tot is None or cus is None or car is None or tot["auto"] or (car["edit"].text().strip() and not car["auto"]):
+            return
+        kop = lambda r: (lambda n: n[0] * 100 + n[1] if n else None)(SW.parse_number(r["edit"].text()) if r else None)
+        t, c = kop(tot), kop(cus)
+        if t is None or c is None:
+            return
+        left = t - c - (kop(by.get("sum_fee")) or 0)
+        text = (SW.format_number(left // 100) + (f",{left % 100:02d}" if left % 100 else "")) if left > 0 else ""
+        if car["edit"].text().strip() != text:
+            car["edit"].setText(text)
+            car["auto"] = True
+            self._write(car, text)
 
     @staticmethod
     def _twin_text(row, value):
@@ -11640,6 +11682,8 @@ class WordFillPage(QDialog):
 
     def _recalc(self):
         """«Итого» и «Общая стоимость» — сумма остальных сумм той же таблицы; составные значения."""
+        if EDITION == "private":
+            self._car_from_total()
         for tot in self.rows:
             if not tot.get("total") or tot["edit"] is None:
                 continue
@@ -11663,6 +11707,12 @@ class WordFillPage(QDialog):
                 self._write(tot, "")
                 continue
             if not nums or any(x is None for x in nums):
+                continue
+            if EDITION == "private" and tot["key"] == "sum_total" and not any(
+                    r["edit"].text().strip() for r in parts if r["key"] != "sum_fee"):
+                if tot["auto"] and tot["edit"].text().strip():  # одни услуги исполнителя — это ещё не общая стоимость
+                    tot["edit"].clear()
+                    self._write(tot, "")
                 continue
             kop = sum(w * 100 + f for w, f in nums)
             if ready:
@@ -11908,6 +11958,8 @@ class WordFillPage(QDialog):
             else:
                 ed.textEdited.connect(lambda t, r=row: self._typed(r, t))
             kind_ = FIELD_CHOICES.get(row["key"])
+            if not kind_ and EDITION == "private" and re.match(r"\s*привод\b", str(row.get("label") or ""), re.I):
+                kind_ = "drive"                           # Private: привод — из списка (передний / задний / полный)
             if kind_:                                     # готовые варианты + своё значение
                 act = ed.addAction(draw_icon("chev_down", self.win._icon_color()), QLineEdit.TrailingPosition)
                 act.setToolTip("Выбрать из готовых вариантов")
@@ -12772,7 +12824,8 @@ class WordFillPage(QDialog):
         # карточка клиента — в папку, куда сохранён документ
         out_dir = os.path.dirname(out)
         card = SW.card_load(out_dir)
-        card.update({k: v for k, v in vals.items() if k in SW.CARD_KEYS})
+        card.update({k: v for k, v in vals.items() if k in SW.CARD_KEYS
+                     and not (k == "delivery_address" and str(v).strip(" ,") == "Россия")})   # одна страна — не адрес
         if num:
             card[self._num_key()] = num
             if SW.PRIVATE and base.lower().startswith("договор") and own is not None and own["key"] == "doc_no":
@@ -17828,7 +17881,9 @@ class InstallmentPage(QDialog):
             return
         date = f"«{d[0]:02d}» {SW.MONTHS[d[1] - 1]} {d[2]}" if d else ""
         folder = self.win.current_dir()
-        name = AI.clean_filename(f"Приложение № 2 к договору {no} — рассрочка" if no else "Приложение № 2 — рассрочка")
+        extra = tpl_company_extra("installment")         # Private: у второй компании свой номер приложения и бухгалтер
+        app = extra.get("app") or "Приложение № 2"
+        name = AI.clean_filename(f"{app} к договору {no} — рассрочка" if no else f"{app} — рассрочка")
         start = os.path.join(folder, name + ".docx")
         old = getattr(self, "_edit_path", "")
         if old and os.path.isdir(os.path.dirname(old)):    # правка готового приложения — в тот же файл
@@ -17843,7 +17898,8 @@ class InstallmentPage(QDialog):
             import stamp_tpl_kit
             tpl = base64.b64decode("".join(stamp_tpl_kit.INSTALLMENT))
             INST.build_docx(tpl, {"contract_no": no, "contract_date": date, "cost": self.ed_cost.text(),
-                                  "customs": self.ed_customs.text(), "first": self.ed_first.text()}, self.res, out)
+                                  "customs": self.ed_customs.text(), "first": self.ed_first.text(),
+                                  "app": extra.get("app", ""), "accountant": extra.get("accountant", "")}, self.res, out)
         except PermissionError:
             QMessageBox.warning(self, "Рассрочка", "Не удалось записать файл — он открыт в Word. Закройте его там и повторите.")
             return
