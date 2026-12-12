@@ -612,7 +612,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.26.1"
+APP_VERSION = "6.26.2"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon, private — из main (tools/make_private.py)
 EDITION_NAMES = {"canon": "Canon", "private": "Private"}  # private — своя версия для одного менеджера (на основе main)
 APP_TITLE = "Stamp Studio" + (" " + EDITION_NAMES[EDITION] if EDITION in EDITION_NAMES else "")
@@ -792,7 +792,8 @@ def draft_list() -> list:
         try:
             with open(os.path.join(DRAFT_DIR, n), "r", encoding="utf-8") as f:
                 d = json.load(f)
-            if isinstance(d, dict) and d.get("tpl"):
+            if isinstance(d, dict) and d.get("tpl") and not (
+                    EDITION != "private" and os.path.basename(str(d["tpl"])).lower() in tpl_hidden()):
                 d["id"] = n[:-5]
                 out.append(d)
         except Exception:
@@ -858,7 +859,35 @@ def tpl_list() -> list:
         names = [n for n in os.listdir(TPL_DIR) if n.lower().endswith(".docx") and not n.startswith("~$")]
     except OSError:
         return []
+    if EDITION != "private":                     # папка шаблонов общая: чужие шаблоны другой редакции не показываем
+        hid = tpl_hidden()
+        names = [n for n in names if n.lower() not in hid]
     return [(os.path.splitext(n)[0], os.path.join(TPL_DIR, n)) for n in sorted(names, key=str.lower)]
+
+
+def tpl_hidden() -> set:
+    """Шаблоны, которые завела себе другая редакция программы (имена файлов в нижнем регистре)."""
+    try:
+        return {str(x).lower() for x in (settings_load().get("tpl_hidden") or [])}
+    except Exception:
+        return set()
+
+
+def tpl_hidden_sync() -> None:
+    """Private: шаблоны не первой компании — только её, в других редакциях их не видно."""
+    comps = tpl_companies()
+    if not comps:
+        return
+    st = settings_load()
+    try:
+        names = [n for n in os.listdir(TPL_DIR) if n.lower().endswith(".docx") and not n.startswith("~$")]
+    except OSError:
+        names = []
+    hid = sorted(n.lower() for n in names
+                 if tpl_company_of(os.path.join(TPL_DIR, n), comps, st) != comps[0][0])
+    if hid != list(st.get("tpl_hidden") or []):
+        st["tpl_hidden"] = hid
+        settings_save(st)
 
 
 def tpl_companies() -> list:
@@ -947,6 +976,7 @@ def tpl_seed() -> int:
     if done != list(st.get("tpl_seeded") or []):
         st["tpl_seeded"] = done
         settings_save(st)
+    tpl_hidden_sync()
     return n
 
 
@@ -10260,6 +10290,7 @@ class WordFillPage(QDialog):
         same = tpl_same_text()                           # после адресов: текст сравнивается уже с действующими
         if same:
             QTimer.singleShot(900, lambda: self.win.show_toast(f"✔  Шаблоны обновлены до новой вёрстки: {same}", 5000))
+        tpl_hidden_sync()                                # после переноса/переименования — сразу
         items = tpl_list()
         comps = tpl_companies()
         if comps:                                        # Private: только шаблоны выбранной компании
