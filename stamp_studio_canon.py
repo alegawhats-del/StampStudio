@@ -612,13 +612,13 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.26.0"
+APP_VERSION = "6.26.1"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon, private — из main (tools/make_private.py)
 EDITION_NAMES = {"canon": "Canon", "private": "Private"}  # private — своя версия для одного менеджера (на основе main)
 APP_TITLE = "Stamp Studio" + (" " + EDITION_NAMES[EDITION] if EDITION in EDITION_NAMES else "")
 EDITION_SETUP = {"canon": ("setup_canon", "StampStudioCanon-Setup-"),
                  "private": ("setup_private", "StampStudioPrivate-Setup-")}.get(EDITION, ("setup", "StampStudio-Setup-"))
-SW.PRIVATE = EDITION == "private"          # правила распознавания полей шаблонов ЛИ-КАРС — только в Private
+SW.PRIVATE = EDITION == "private"          # правила распознавания полей шаблонов Private — только в ней
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
 UPDATE_URL = "https://raw.githubusercontent.com/alegawhats-del/StampStudio/main/version.json"
 
@@ -861,6 +861,36 @@ def tpl_list() -> list:
     return [(os.path.splitext(n)[0], os.path.join(TPL_DIR, n)) for n in sorted(names, key=str.lower)]
 
 
+def tpl_companies() -> list:
+    """Вкладки компаний над списком шаблонов — только в Private: [(название, {шаблоны компании})].
+    Пусто — вкладок нет (основная версия и Canon)."""
+    if EDITION != "private":
+        return []
+    try:
+        import stamp_tpl_kit_private
+    except Exception:
+        return []
+    return [(n, set(names)) for n, names in getattr(stamp_tpl_kit_private, "COMPANIES", ())]
+
+
+def tpl_company_of(path, comps, st=None) -> str:
+    """Чей шаблон: куда его отнесли → набор компании → первая (основная)."""
+    if not comps:
+        return ""
+    st = st if st is not None else settings_load()
+    own = (st.get("tpl_company") or {}).get(os.path.basename(path).lower())
+    if own in [c for c, _n in comps]:
+        return own
+    stem = os.path.splitext(os.path.basename(path))[0]
+    return next((c for c, names in comps if stem in names), comps[0][0])
+
+
+def tpl_company_set(path, company):
+    st = settings_load()
+    st.setdefault("tpl_company", {})[os.path.basename(path).lower()] = company
+    settings_save(st)
+
+
 def tpl_seed() -> int:
     """Положить в шаблоны те, что идут с программой. Каждый — один раз: удалённый шаблон сам не возвращается."""
     try:
@@ -873,7 +903,7 @@ def tpl_seed() -> int:
     olds = dict(getattr(stamp_tpl_kit, "OLD", {}))
     kit = list(stamp_tpl_kit.TEMPLATES)
     counters = {}
-    if EDITION == "private":                     # шаблоны ЛИ-КАРС — только в Private
+    if EDITION == "private":                     # свои шаблоны Private — только в ней
         try:
             import stamp_tpl_kit_private
             kit += list(stamp_tpl_kit_private.TEMPLATES)
@@ -1107,7 +1137,7 @@ def tpl_rename(path: str, name: str) -> str:
     os.rename(path, dst)
     st = settings_load()                                  # поля и счётчик номеров привязаны к имени файла
     old_id, new_id = os.path.basename(path).lower(), os.path.basename(dst).lower()
-    for part in ("word_marks", "doc_counters"):
+    for part in ("word_marks", "doc_counters", "tpl_company"):
         if old_id in (st.get(part) or {}):
             st[part][new_id] = st[part].pop(old_id)
     settings_save(st)
@@ -10117,6 +10147,26 @@ class WordFillPage(QDialog):
         cap = QLabel("ШАБЛОНЫ")
         cap.setObjectName("paneltitle")
         th.addWidget(cap)
+        self.b_comp = {}
+        comps = tpl_companies()
+        crow = QHBoxLayout()                             # Private: шаблоны по компаниям — переключатель своей строкой
+        crow.setSpacing(6)
+        if comps:
+            st0 = settings_load()
+            cur = st0.get("tpl_company_tab") if st0.get("tpl_company_tab") in [c for c, _n in comps] else comps[0][0]
+            for name, _names in comps:
+                b = QPushButton(name)
+                b.setObjectName("seg")
+                b.setCheckable(True)
+                b.setChecked(name == cur)
+                b.setCursor(Qt.PointingHandCursor)
+                b.setToolTip(f"Шаблоны компании «{name}». Новый шаблон добавится в открытую вкладку; "
+                             "перенести шаблон — правая кнопка по нему.")
+                b.clicked.connect(lambda _c=False, n=name: self.tpl_company_pick(n))
+                b.setMinimumWidth(b.sizeHint().width() + 24)
+                crow.addWidget(b)
+                self.b_comp[name] = b
+            crow.addStretch(1)
         self.lbl_tpl = QLabel("")
         self.lbl_tpl.setObjectName("hint")
         th.addWidget(self.lbl_tpl, 1)
@@ -10130,6 +10180,8 @@ class WordFillPage(QDialog):
         self.win._themed_buttons.append((self.b_tpl_add, "plus", False))
         th.addWidget(self.b_tpl_add)
         v.addLayout(th)
+        if self.b_comp:
+            v.addLayout(crow)
         self.lst_tpl = QListWidget()
         self.lst_tpl.setObjectName("tpllist")
         # ровные строки в несколько колонок: значок слева, название целиком в одну строку
@@ -10209,6 +10261,11 @@ class WordFillPage(QDialog):
         if same:
             QTimer.singleShot(900, lambda: self.win.show_toast(f"✔  Шаблоны обновлены до новой вёрстки: {same}", 5000))
         items = tpl_list()
+        comps = tpl_companies()
+        if comps:                                        # Private: только шаблоны выбранной компании
+            st_ = settings_load()
+            cur = self.tpl_company_now()
+            items = [(n, p) for n, p in items if tpl_company_of(p, comps, st_) == cur]
         ic = draw_icon("word", self.win._icon_color())
         for name, path in items:
             it = QListWidgetItem(ic, name)
@@ -10244,6 +10301,26 @@ class WordFillPage(QDialog):
 
     TPL_ROW = 40
     TPL_INST = "@installment"
+
+    def tpl_company_now(self):
+        comps = tpl_companies()
+        if not comps:
+            return ""
+        cur = settings_load().get("tpl_company_tab")
+        return cur if cur in [c for c, _n in comps] else comps[0][0]
+
+    def tpl_company_pick(self, name):
+        st = settings_load()
+        st["tpl_company_tab"] = name
+        settings_save(st)
+        for n, b in self.b_comp.items():
+            b.setChecked(n == name)
+        self.tpl_reload()
+
+    def tpl_move(self, path, company):
+        tpl_company_set(path, company)
+        self.tpl_reload()
+        self.win.show_toast(f"✔  Шаблон «{os.path.splitext(os.path.basename(path))[0]}» — теперь во вкладке «{company}»", 4000)
 
     def tpl_open(self, path):
         if path == self.TPL_INST:
@@ -10553,6 +10630,8 @@ class WordFillPage(QDialog):
                 new = tpl_add(path)
                 if isinstance(new, str) and os.path.exists(new):
                     tpl_fix_file(new, backup=False)
+                    if tpl_companies():                  # Private: шаблон — в компанию открытой вкладки
+                        tpl_company_set(new, self.tpl_company_now())
                 n += 1
             except Exception as e:
                 QMessageBox.warning(self, "Шаблоны", f"Не удалось добавить «{os.path.basename(path)}»:\n{e}")
@@ -10580,6 +10659,13 @@ class WordFillPage(QDialog):
         m.addAction(draw_icon("refresh", col), "Заменить файлом…", lambda: self.tpl_replace_dialog(path))
         if tpl_backups(path):
             m.addAction(draw_icon("refresh", col), "Вернуть прежнюю версию", lambda: self.tpl_undo(path))
+        comps = tpl_companies()
+        if comps:
+            own = tpl_company_of(path, comps)
+            sub = m.addMenu(draw_icon("datalist", col), "Перенести в компанию")
+            for c, _n in comps:
+                a = sub.addAction(c, lambda c=c: self.tpl_move(path, c))
+                a.setEnabled(c != own)
         m.addSeparator()
         m.addAction(draw_icon("trash", col), "Удалить из шаблонов", lambda: self.tpl_delete(path))
         self._menu_show(m, self.lst_tpl.viewport().mapToGlobal(pos))
@@ -11141,7 +11227,8 @@ class WordFillPage(QDialog):
             elif f.kind == "tail":
                 key = SW.guess_label(f.label) or SW.guess_key(f.label)
             else:
-                key = SW.guess_key(before) or (SW.guess_label(ctx) if ctx and len(before.strip()) < 3 else "")
+                key = SW.guess_key(before) or (SW.guess_label(ctx) if ctx and len(before.strip()) < 3 else "") \
+                    or (SW.guess_sum(before) if f.kind == "sum" else "")
             if f.kind == "date":
                 ref = re.search(r"договор\w*\s*№[^№]{0,40}\bот\s*$", before.lower()) or \
                     (SW.PRIVATE and re.search(r"регистрации на территории российской федерации\s+от\s*$", before.lower()))
@@ -11170,11 +11257,12 @@ class WordFillPage(QDialog):
         body_ = self.view.toPlainText()
         for name, text, cnt in self.wd.dummies:
             spans = self._find_all(text)
-            if name == "Номер договора" and text == "000":   # образец ЛИ-КАРС «№ 000» — не «000» внутри сумм
+            if name == "Номер договора" and text == "000":   # образец «№ 000» (Private) — не «000» внутри сумм
                 spans = [sp for sp in spans if body_[max(0, sp[0] - 2):sp[0]] == "№ "]
             if spans:
                 key = SW.DUMMY_KEYS.get(name, "")
-                if key == "contract_no" and not re.match(r"[А-ЯЁA-Z]", text):
+                ref_ = SW.PRIVATE and text == "000" and bool(self.wd.highlights)
+                if key == "contract_no" and not re.match(r"[А-ЯЁA-Z]", text) and not ref_:
                     key = "doc_no"                       # «000–2026» — собственный номер этого документа
                 title = name
                 if name == "Дата" and len(spans) == 1:    # дата-образец: по словам перед ней понятно, чья она
@@ -11252,10 +11340,11 @@ class WordFillPage(QDialog):
             rows += self._filled_rows(taken, rows)
         rows += self._highlight_rows(taken)
         if self.wd.highlights:                           # в шаблоне поля помечены жёлтым — догадки о подписях не нужны
-            rows = [r for r in rows if r["kind"] not in ("tail", "cell") + (("blank",) if SW.PRIVATE else ())]
+            rows = [r for r in rows if r["kind"] not in ("tail", "cell") and not (SW.PRIVATE and r["kind"] == "blank" and not r["key"])]
         rows.sort(key=lambda r: (bool(r["current"]), r["cursors"][0].selectionStart()))
         # номер этого документа: первое по тексту поле-номер (заголовок «ДОГОВОР № …», «Счёт № …»)
-        nums = [r for r in rows if r["key"] == "doc_no" or (r["kind"] == "dummy" and r["dummy"] == "Номер договора")]
+        nums = [r for r in rows if r["key"] == "doc_no" or (r["kind"] == "dummy" and r["dummy"] == "Номер договора"
+                                                            and not (SW.PRIVATE and r["key"] == "contract_no" and self.wd.highlights))]
         own = min(nums, key=lambda r: r["cursors"][0].selectionStart()) if nums else None
         for r in rows:
             r["docnum"] = r is own
@@ -11344,6 +11433,8 @@ class WordFillPage(QDialog):
                         key = "de_km"
                     elif re.search(r"herstellungsjahr|baujahr|erstzulassung", lab) or re.search(r"\d{2}/\d{0,2}\s*$", low):
                         key = "de_year2" if len(text) <= 2 else "de_year"
+            if SW.PRIVATE and not key and not fixed:     # по самому образцу: 17 нулей — VIN, «2025» — год
+                key = "vin" if re.fullmatch(r"0{17}", text) else ("year" if re.fullmatch(r"(?:19|20)\d\d", text) and not german else "")
             title = SW.KEY_TITLES.get(key) if key and key != "doc_no" and not german else None
             title = title or (labels[0] if labels else "") or "Поле"
             title = title[:1].upper() + title[1:]
@@ -12653,6 +12744,8 @@ class WordFillPage(QDialog):
         card.update({k: v for k, v in vals.items() if k in SW.CARD_KEYS})
         if num:
             card[self._num_key()] = num
+            if SW.PRIVATE and base.lower().startswith("договор") and own is not None and own["key"] == "doc_no":
+                card["contract_no"] = num                # номер договора — в карточку: на него ссылаются счёт и другие
         card.pop("fio_short", None)
         saved = SW.card_save(out_dir, card) if card else True
         draft_delete(getattr(self, "_draft_id", ""))

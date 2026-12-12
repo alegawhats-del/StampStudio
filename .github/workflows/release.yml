@@ -113,7 +113,7 @@ jobs:
             if ($txt -notmatch "calc=ok") { Write-Error "Customs calculator is broken in ${exe} - $txt"; exit 1 }
             if ($txt -notmatch "inst=ok") { Write-Error "Installment calculator is broken in ${exe} - $txt"; exit 1 }
             if ($txt -notmatch "tpl=6") { Write-Error "Bundled templates are missing in ${exe} - $txt"; exit 1 }
-            $wantp = if ($exe -like "*Private*") { "tplp=2" } else { "tplp=0" }
+            $wantp = if ($exe -like "*Private*") { "tplp=4" } else { "tplp=0" }
             if ($txt -notmatch $wantp) { Write-Error "LI-KARS templates: expected $wantp in ${exe} - $txt"; exit 1 }
             if ($txt -notmatch "conv=ok") { Write-Error "Converter is broken in ${exe} - $txt"; exit 1 }
             if ($txt -notmatch "pdf2docx=ok") { Write-Error "PDF to Word is broken in ${exe} - $txt"; exit 1 }
