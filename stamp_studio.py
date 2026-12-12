@@ -612,7 +612,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.25.4"
+APP_VERSION = "6.25.5"
 EDITION = "main"                 # main — основная, canon — для сканеров Canon
 APP_TITLE = "Stamp Studio" + (" Canon" if EDITION == "canon" else "")
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
@@ -9040,6 +9040,23 @@ class ElideLabel(ClickLabel):
         p.end()
 
 
+class PathLabel(ElideLabel):
+    """Путь к открытой папке в одну строку, прижат вправо. Не помещается — многоточие в середине:
+    диск в начале и папка клиента в конце видны всегда. Щелчок — открыть папку в проводнике."""
+
+    def sizeHint(self):
+        return QSize(min(260, self.fontMetrics().horizontalAdvance(self._full) + 4), super().sizeHint().height())
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        fm = self.fontMetrics()
+        p.setPen(self.palette().color(self.foregroundRole()))
+        p.setFont(self.font())
+        p.drawText(self.rect().adjusted(0, 0, -2, 0), Qt.AlignRight | Qt.AlignVCenter,
+                   fm.elidedText(self._full, Qt.ElideMiddle, max(0, self.width() - 4)))
+        p.end()
+
+
 def split_issued(text):
     """«13.05.2022 ГУ МВД России по Московской области» → («13.05.2022», «ГУ МВД России по Московской области»)."""
     text = " ".join(str(text or "").split())
@@ -11287,7 +11304,9 @@ class WordFillPage(QDialog):
                 val = re.sub(r"\s*00 коп\.\s*$", "", SW.money_cell(str(val)))
             if val and r.get("de"):
                 val = self._de_text(r, val)
-            if val and (not r["edit"].text().strip() or r["auto"] or (not only_empty)):
+            stock = r["key"] == "delivery_address" and r["edit"].text().strip() in (str(r.get("sample") or "").strip(),
+                                                                                   "Россия, г. Москва")
+            if val and (not r["edit"].text().strip() or r["auto"] or stock or (not only_empty)):     # «Россия, г. Москва» из бланка — не ввод
                 r["edit"].setText(val)
                 r["auto"] = True
                 self._write(r, val)
@@ -21371,15 +21390,13 @@ class MainWindow(QMainWindow):
         self._themed_buttons.append((b_up, "up", False))
         row.addWidget(b_up, 0)
 
-        row.addSpacing(6)
-        self.lbl_path = QLabel("")
-        self.lbl_path.setObjectName("path")
-        self.lbl_path.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.lbl_path.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.lbl_path.setMinimumWidth(0)
-        row.addWidget(self.lbl_path, 1)
-
         bar.addWidget(holder)
+
+    def _open_dir_outside(self):
+        """Открыть текущую папку в проводнике Windows."""
+        folder = self.current_dir()
+        if folder and os.path.isdir(folder):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
 
     def _build_side_panel(self):
         self.no_wheel = NoWheelFilter(self)
@@ -21445,7 +21462,17 @@ class MainWindow(QMainWindow):
         outer.setSpacing(8)
         title = QLabel("ОБЗОР")
         title.setObjectName("paneltitle")
-        outer.addWidget(title)
+        trow = QHBoxLayout()
+        trow.setContentsMargins(0, 0, 2, 0)
+        trow.setSpacing(10)
+        trow.addWidget(title, 0)
+        self.lbl_path = PathLabel("")                # путь к открытой папке — всегда виден, рядом с «ОБЗОР»
+        self.lbl_path.setObjectName("path")
+        self.lbl_path.setCursor(Qt.PointingHandCursor)
+        self.lbl_path.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.lbl_path.clicked.connect(self._open_dir_outside)
+        trow.addWidget(self.lbl_path, 1)
+        outer.addLayout(trow)
         self._themed_buttons = getattr(self, "_themed_buttons", [])
 
         splitter = QSplitter(Qt.Vertical)
@@ -21870,7 +21897,7 @@ class MainWindow(QMainWindow):
         folder = self.current_dir()
         self._watch_folder(folder)
         self.lbl_path.setText(folder)
-        self.lbl_path.setToolTip(folder)
+        self.lbl_path.setToolTip(f"{folder}\nЩелчок — открыть папку в проводнике")
         self._client_line()
         self.file_list.clear()
         col = self._icon_color() if hasattr(self, "_icon_color") else "#888888"
