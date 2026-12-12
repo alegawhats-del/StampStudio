@@ -385,6 +385,60 @@ def join_torn(doc) -> int:
     return n
 
 
+RE_LOADING = re.compile(r"^\s*место погрузки\s*$", re.I)
+RE_DELIVERY_ROW = re.compile(r"^\s*адрес доставки\W*$", re.I)
+
+
+def add_delivery_row(doc, value="") -> int:
+    """Таблица условий доставки («№ | Условие | Значение», строка «Место погрузки»): второй строкой —
+    «Адрес доставки» (его значение берётся из карточки клиента, как в договоре на пригон), номера ниже сдвигаются.
+    Таблица, где адрес доставки уже есть, не трогается. Сколько строк добавлено."""
+    import copy as _copy
+    T = P[:-1] + "t"
+    TR, TC = P[:-1] + "tr", P[:-1] + "tc"
+    text = lambda el: "".join(t.text or "" for t in el.iter(T))
+
+    def put(tc, value_):
+        ps = [p for p in tc if p.tag == P]
+        for extra in ps[1:]:
+            tc.remove(extra)
+        runs = [r for r in ps[0].iter(P[:-1] + "r") if r.find(T) is not None]
+        if not runs:
+            return
+        for r in runs[1:]:
+            r.getparent().remove(r)
+        ts = runs[0].findall(T)
+        for t in ts[1:]:
+            runs[0].remove(t)
+        ts[0].text = value_
+        ts[0].set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+
+    n = 0
+    for tbl in doc.element.body.iter(P[:-1] + "tbl"):
+        rows = [r for r in tbl if r.tag == TR]
+        cells = [[c for c in r if c.tag == TC] for r in rows]
+        if any(len(c) >= 3 and RE_DELIVERY_ROW.match(text(c[1])) for c in cells):
+            continue
+        at = next((i for i, c in enumerate(cells) if len(c) >= 3 and RE_LOADING.match(text(c[1]))), None)
+        if at is None:
+            continue
+        new = _copy.deepcopy(rows[at])
+        nc = [c for c in new if c.tag == TC]
+        put(nc[1], "Адрес доставки")
+        put(nc[-1], value)
+        rows[at].addnext(new)
+        num = re.match(r"^\s*(\d+)(\.?)\s*$", text(cells[at][0]))
+        if num:
+            k, dot = int(num.group(1)), num.group(2)
+            put(nc[0], f"{k + 1}{dot}")
+            for c in cells[at + 1:]:
+                m = re.match(r"^(\s*)(\d+)(\.?)(\s*)$", text(c[0]))
+                if m:
+                    put(c[0], f"{m.group(1)}{int(m.group(2)) + 1}{m.group(3)}{m.group(4)}")
+        n += 1
+    return n
+
+
 class WordDoc:
     def __init__(self, path):
         import docx                                   # python-docx (lxml): сохраняет файл без потерь

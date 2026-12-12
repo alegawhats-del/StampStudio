@@ -612,7 +612,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.25.3"
+APP_VERSION = "6.25.4"
 EDITION = "main"                 # main — основная, canon — для сканеров Canon
 APP_TITLE = "Stamp Studio" + (" Canon" if EDITION == "canon" else "")
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
@@ -932,7 +932,7 @@ def tpl_backup(path):
     return out
 
 
-TPL_FIXES = 3                                        # номер набора правок; новый набор — число больше
+TPL_FIXES = 4                                        # номер набора правок; новый набор — число больше
 _INCORP = "220121, Республика Беларусь, Фрунзенский район, г. Минск, ул. Бельского, 4, пом. 1Н"
 TPL_FIX_RULES = (
     (re.compile(r"(?:Республика Беларусь,\s*)?(?:г\.\s*)?Минск, ул\. Одоевского,? 115\s?А,? (?:помещение|пом\.) 256"), _INCORP),
@@ -950,6 +950,7 @@ def tpl_fix_file(path, backup=True) -> int:
     try:
         wd = SW.WordDoc(path)
         k = wd.joined                            # оторвавшийся хвост фразы (п. 6.3) уже склеен при открытии
+        k += SW.add_delivery_row(wd.doc)          # таблица доставки: строка «Адрес доставки» второй строкой
         for i in range(len(wd.pars)):
             old = wd.text(i)
             new = old
@@ -974,7 +975,7 @@ def tpl_fix_file(path, backup=True) -> int:
         return 0
 
 
-TPL_SAME = 5                                         # номер сверки с готовыми шаблонами; новая вёрстка — число больше
+TPL_SAME = 6                                         # номер сверки с готовыми шаблонами; новая вёрстка — число больше
 
 
 def _tpl_plain(path) -> str:
