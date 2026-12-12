@@ -612,7 +612,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.26.3"
+APP_VERSION = "6.26.4"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon, private — из main (tools/make_private.py)
 EDITION_NAMES = {"canon": "Canon", "private": "Private"}  # private — своя версия для одного менеджера (на основе main)
 APP_TITLE = "Stamp Studio" + (" " + EDITION_NAMES[EDITION] if EDITION in EDITION_NAMES else "")
@@ -2059,11 +2059,27 @@ class PenBar(QFrame):
         s["pen_presets"] = sets[-12:]
         settings_save(s)
         self.b_sets.setToolTip(f"Набор «{name}» сохранён. Нажмите, чтобы выбрать другой.")
+        self._sets_label()
 
     def delete_set(self, name):
         s = settings_load()
         s["pen_presets"] = [p for p in (s.get("pen_presets") or []) if p.get("name") != name]
         settings_save(s)
+        self._sets_label()
+
+    def _sets_label(self):
+        """Private: на кнопке — набор, который сейчас стоит (толщина, плавность и цвет совпадают с ним)."""
+        if EDITION != "private" or not hasattr(self, "b_sets"):
+            return
+        cur = self.current_set()
+        hit = next((p for p in (settings_load().get("pen_presets") or [])
+                    if all(p.get(k) == cur[k] for k in cur)), None)
+        name = str(hit.get("name", "")) if hit else ""
+        text = QFontMetrics(self.b_sets.font()).elidedText(name, Qt.ElideRight, 120) if name else "Наборы"
+        if self.b_sets.text() != text:
+            self.b_sets.setText(text)
+        self.b_sets.setToolTip(("Сейчас набор «" + name + "». Нажмите, чтобы выбрать другой." if name else
+                                "Свои настройки — ни один набор не совпадает. Нажмите, чтобы выбрать или сохранить."))
 
     def _pick_ink(self, i, notify=True):
         self.ink_index = i
@@ -2073,6 +2089,7 @@ class PenBar(QFrame):
             self._changed()
 
     def _changed(self, *_):
+        self._sets_label()
         self.lbl_width.setText(f"{self.sl_width.value() / 10:.1f} мм")
         v = self.sl_smooth.value()
         self.lbl_smooth.setText("резко" if v < 15 else ("плавно" if v > 70 else "средне"))
