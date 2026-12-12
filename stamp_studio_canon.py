@@ -612,9 +612,13 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.25.5"
-EDITION = "canon"                 # main — основная, canon — для сканеров Canon
-APP_TITLE = "Stamp Studio" + (" Canon" if EDITION == "canon" else "")
+APP_VERSION = "6.26.0"
+EDITION = "canon"                 # main — основная, canon — для сканеров Canon, private — из main (tools/make_private.py)
+EDITION_NAMES = {"canon": "Canon", "private": "Private"}  # private — своя версия для одного менеджера (на основе main)
+APP_TITLE = "Stamp Studio" + (" " + EDITION_NAMES[EDITION] if EDITION in EDITION_NAMES else "")
+EDITION_SETUP = {"canon": ("setup_canon", "StampStudioCanon-Setup-"),
+                 "private": ("setup_private", "StampStudioPrivate-Setup-")}.get(EDITION, ("setup", "StampStudio-Setup-"))
+SW.PRIVATE = EDITION == "private"          # правила распознавания полей шаблонов ЛИ-КАРС — только в Private
 GITHUB_URL = "https://github.com/alegawhats-del/StampStudio"
 UPDATE_URL = "https://raw.githubusercontent.com/alegawhats-del/StampStudio/main/version.json"
 
@@ -866,8 +870,24 @@ def tpl_seed() -> int:
         return 0
     st = settings_load()
     done, n = list(st.get("tpl_seeded") or []), 0
-    olds = getattr(stamp_tpl_kit, "OLD", {})
-    for name, *chunks in stamp_tpl_kit.TEMPLATES:
+    olds = dict(getattr(stamp_tpl_kit, "OLD", {}))
+    kit = list(stamp_tpl_kit.TEMPLATES)
+    counters = {}
+    if EDITION == "private":                     # шаблоны ЛИ-КАРС — только в Private
+        try:
+            import stamp_tpl_kit_private
+            kit += list(stamp_tpl_kit_private.TEMPLATES)
+            olds.update(getattr(stamp_tpl_kit_private, "OLD", {}))
+            counters = dict(getattr(stamp_tpl_kit_private, "COUNTERS", {}))
+        except Exception:
+            pass
+    for name, last in counters.items():          # нумерация договоров продолжается с заданного номера — один раз
+        tid = (name + ".docx").lower()
+        box = st.setdefault("doc_counters", {})
+        if tid not in box and name not in (st.get("tpl_seeded") or []):
+            box[tid] = {"last": str(last), "ts": time.time()}
+            settings_save(st)
+    for name, *chunks in kit:
         if name in done:
             # шаблон из прежнего выпуска, который не правили, — заменить исправленным
             try:
@@ -7680,7 +7700,7 @@ class ReleasesThread(QThread):
                                                        "Accept": "application/vnd.github+json"})
             with urllib.request.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-            want = "StampStudioCanon-Setup-" if EDITION == "canon" else "StampStudio-Setup-"
+            want = EDITION_SETUP[1]                    # установщик своей версии: основной, Canon или Private
             out = []
             for r in data:
                 if r.get("draft") or r.get("prerelease"):
@@ -9761,6 +9781,122 @@ class ClientCardDialog(QDialog):
         self.accept()
 
 
+PHOTO_DIR = os.path.join(LIB_DIR, "word_photos")
+
+
+def photo_store(img: QImage) -> str:
+    """Фото для документа — в папку программы: не больше 1600 точек по длинной стороне, JPEG."""
+    if img is None or img.isNull():
+        return ""
+    if max(img.width(), img.height()) > 1600:
+        img = img.scaled(1600, 1600, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    if img.hasAlphaChannel():                        # прозрачный фон — белым, как на бумаге
+        flat = QImage(img.size(), QImage.Format_RGB32)
+        flat.fill(Qt.white)
+        pp = QPainter(flat)
+        pp.drawImage(0, 0, img)
+        pp.end()
+        img = flat
+    os.makedirs(PHOTO_DIR, exist_ok=True)
+    path = os.path.join(PHOTO_DIR, datetime.datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6] + ".jpg")
+    return path if img.save(path, "JPG", 88) else ""
+
+
+class PhotoCell(QFrame):
+    """Клетка таблицы фото в документе: щёлкнуть — выбрать, Ctrl+V — вставить фото из буфера,
+    можно перетащить файл. Del — убрать."""
+
+    def __init__(self, page, key):
+        super().__init__()
+        self.page, self.key = page, key
+        self.setFocusPolicy(Qt.ClickFocus)
+        self.setAcceptDrops(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setMinimumSize(64, 50)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setFixedHeight(70)
+        self.setToolTip("Щёлкните и нажмите Ctrl+V — вставится фото из буфера обмена.\n"
+                        "Можно перетащить сюда файл. Del — убрать фото. Правая кнопка — меню.")
+        self._pix = None
+        self._src = ""
+
+    def set_photo(self, path):
+        self._src = path or ""
+        self._pix = None
+        if path:
+            im = QImage(path)
+            if not im.isNull():
+                self._pix = QPixmap.fromImage(im.scaled(320, 240, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        self.update()
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        r = QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5)
+        sel = self.page._photo_sel == self.key
+        dark = getattr(self.page.win, "theme", "light") == "dark"
+        acc = QColor("#d69a33")
+        p.setPen(QPen(acc if sel else QColor(255, 255, 255, 60) if dark else QColor("#d8d2c4"), 2.2 if sel else 1.2,
+                      Qt.SolidLine if (sel or self._pix) else Qt.DashLine))
+        p.setBrush(QColor(255, 255, 255, 14) if dark else QColor("#faf7f0"))
+        p.drawRoundedRect(r, 7, 7)
+        if self._pix is not None:
+            pm = self._pix.scaled(int(r.width()) - 6, int(r.height()) - 6, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            p.drawPixmap(int(r.center().x() - pm.width() / 2), int(r.center().y() - pm.height() / 2), pm)
+        else:
+            p.setPen(acc if sel else QColor(self.page.win._icon_color()))
+            f = p.font()
+            f.setPointSizeF(max(7.5, f.pointSizeF() - 1))
+            p.setFont(f)
+            n = self.key[0] * self.page._photo_shape[1] + self.key[1] + 1
+            p.drawText(r, Qt.AlignCenter, f"{n}\n" + ("Ctrl+V" if sel else "+"))
+        p.end()
+
+    def mousePressEvent(self, e):
+        self.page._photo_pick(self.key)
+        self.setFocus()
+        if e.button() == Qt.RightButton:
+            self._menu(e.globalPosition().toPoint())
+
+    def mouseDoubleClickEvent(self, _e):
+        self.page._photo_files(self.key)
+
+    def _menu(self, pos):
+        m = QMenu(self)
+        m.addAction("Вставить фото из буфера  (Ctrl+V)", lambda: self.page._photo_paste(self.key))
+        m.addAction("Выбрать файлы…", lambda: self.page._photo_files(self.key))
+        a = m.addAction("Убрать фото  (Del)", lambda: self.page._photo_set(self.key, ""))
+        a.setEnabled(bool(self._src))
+        m.exec(pos)
+
+    def keyPressEvent(self, e):
+        if e.matches(QKeySequence.Paste):
+            self.page._photo_paste(self.key)
+        elif e.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+            self.page._photo_set(self.key, "")
+        elif e.key() in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down):
+            dr, dc = {Qt.Key_Left: (0, -1), Qt.Key_Right: (0, 1), Qt.Key_Up: (-1, 0), Qt.Key_Down: (1, 0)}[e.key()]
+            rr, cc = self.key[0] + dr, self.key[1] + dc
+            if (rr, cc) in self.page._photo_cells:
+                self.page._photo_pick((rr, cc))
+                self.page._photo_cells[(rr, cc)].setFocus()
+        else:
+            super().keyPressEvent(e)
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls() or e.mimeData().hasImage():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        md = e.mimeData()
+        if md.hasUrls():
+            paths = [u.toLocalFile() for u in md.urls() if u.isLocalFile()]
+            self.page._photo_put_files(self.key, paths)
+        elif md.hasImage():
+            self.page._photo_set(self.key, photo_store(QImage(md.imageData())))
+        e.acceptProposedAction()
+
+
 class WordFillPage(QDialog):
     """Редактор документов Word внутри главного окна: слева сам документ с оформлением, справа — поля.
     Меняется только текст; шрифты, таблицы, нумерация и отступы остаются как в файле."""
@@ -10197,11 +10333,12 @@ class WordFillPage(QDialog):
         """Отпечаток заполнения — чтобы понять, менялось ли что-то после сохранения в черновик."""
         return json.dumps([sorted((str(k), v) for k, v in self.view.changed_paragraphs().items()),
                            getattr(self, "_extras_data", []), list(getattr(self, "_inst_data", ())),
-                           getattr(self, "_tradein_data", {})], ensure_ascii=False, sort_keys=True, default=str)
+                           getattr(self, "_tradein_data", {}), getattr(self, "_photos", {})],
+                          ensure_ascii=False, sort_keys=True, default=str)
 
     def _unsaved(self):
         """Есть несохранённое: правки в документе, которых нет ни в файле, ни в черновике."""
-        if self.wd is None or not self.view.changed_paragraphs():
+        if self.wd is None or not (self.view.changed_paragraphs() or getattr(self, "_photos", {})):
             return False
         return not (getattr(self, "_draft_id", "") and getattr(self, "_draft_sig", None) == self._draft_state())
 
@@ -10221,6 +10358,7 @@ class WordFillPage(QDialog):
                 "fields": fields, "extras": [list(x) for x in getattr(self, "_extras_data", [])],
                 "inst": list(getattr(self, "_inst_data", ("", "", False))),
                 "tradein": getattr(self, "_tradein_data", None) or {},
+                "photos": dict(getattr(self, "_photos", {})),
                 "pars": {str(k): v for k, v in self.view.changed_paragraphs().items()}}
         try:
             self._draft_id = draft_save(getattr(self, "_draft_id", ""), data)
@@ -10347,6 +10485,13 @@ class WordFillPage(QDialog):
             for k, e in self.ed_trade.items():
                 e.setText(str(td["values"].get(k, "")))
             self.b_trade.setChecked(bool(td.get("on")))
+        for k, p_ in (d.get("photos") or {}).items():    # фото для таблицы документа
+            try:
+                key = tuple(int(x) for x in k.split(","))
+            except ValueError:
+                continue
+            if os.path.isfile(p_):
+                self._photo_set(key, p_)
         for _pass in (0, 1):                         # второй проход — то, что пересчиталось не так, как было вписано
             for row, f in todo:
                 if row["edit"].text() != f["text"]:
@@ -10941,6 +11086,8 @@ class WordFillPage(QDialog):
         if row.get("virtual"):
             return                                       # своё место в документе у такого поля — через главное поле
         new = self._render(row, value)
+        if new is not None and row.get("dummy") == "ФИО" and row["orig"] and row["orig"][0].isupper():
+            new = new.upper()                            # в шаблоне имя заглавными («ИВАНОВ ИВАН ИВАНОВИЧ») — так и пишется
         self.view.blockSignals(True)
         for k, c in enumerate(row["cursors"]):
             text = row["orig"][k] if new is None else (row.get("pre") or {}).get(k, "") + new + (row.get("extra") or {}).get(k, "")
@@ -10966,6 +11113,12 @@ class WordFillPage(QDialog):
         self._draft_sig = None
         self._inst_data = ("", "", False)
         self._tradein_data = {"on": False, "values": {}}
+        self._photos, self._photo_sel, self._photo_cells = {}, None, {}
+        pt = SW.photo_tables(self.wd.doc) if SW.PRIVATE else []      # фото в документ — только в Private
+        self._photo_tbl = pt[0][0] if pt else None
+        self._photo_shape = (len(pt[0][1]), len(pt[0][2])) if pt else (0, 0)
+        self._photo_rows = list(pt[0][1]) if pt else []              # какие строки таблицы — под фото
+        self._photo_cols = list(pt[0][2]) if pt else []              # какие столбцы таблицы — под фото
         self.lbl_doc.setText(os.path.basename(path))
         self.lbl_doc.setToolTip(path)
         self.view.blockSignals(True)
@@ -10984,16 +11137,17 @@ class WordFillPage(QDialog):
             before = self.wd.text(f.par)[:f.start][-70:]
             ctx = f.meta.get("ctx", "")
             if f.kind in ("cell", "sum") and ctx:
-                key = SW.guess_label(ctx)
+                key = SW.guess_label(ctx) or (SW.guess_sum(before) if f.kind == "sum" else "")
             elif f.kind == "tail":
                 key = SW.guess_label(f.label) or SW.guess_key(f.label)
             else:
                 key = SW.guess_key(before) or (SW.guess_label(ctx) if ctx and len(before.strip()) < 3 else "")
             if f.kind == "date":
-                ref = re.search(r"договор\w*\s*№[^№]{0,40}\bот\s*$", before.lower())
+                ref = re.search(r"договор\w*\s*№[^№]{0,40}\bот\s*$", before.lower()) or \
+                    (SW.PRIVATE and re.search(r"регистрации на территории российской федерации\s+от\s*$", before.lower()))
                 own = bool(re.search(r"к договору\s*№", before.lower()))
                 key = "contract_date" if (ref and not own) or (not any(r["kind"] == "date" for r in rows) and
-                                                               any(n == "Номер договора" and re.match(r"[А-ЯЁA-Z]", t)
+                                                               any(n == "Номер договора" and (re.match(r"[А-ЯЁA-Z]", t) or (SW.PRIVATE and t == "000"))
                                                                    for n, t, _c in self.wd.dummies)) else ""
             elif f.kind == "blank" and re.search(r"(?<!к )договор(?:ом|а|у)?\s*№\s*$", before.lower()):
                 key = "contract_no"
@@ -11011,10 +11165,13 @@ class WordFillPage(QDialog):
             row["table"] = f.meta.get("table", "")
             if f.meta.get("twin"):
                 row["twin"] = True                       # повторяет номер договора, вписанный в начале
-            row["total"] = bool(f.kind == "sum" and SW.TOTAL_RE.search(ctx or ""))
+            row["total"] = bool(f.kind == "sum" and (SW.TOTAL_RE.search(ctx or "") or (SW.PRIVATE and key == "sum_total")))
             rows.append(row)
+        body_ = self.view.toPlainText()
         for name, text, cnt in self.wd.dummies:
             spans = self._find_all(text)
+            if name == "Номер договора" and text == "000":   # образец ЛИ-КАРС «№ 000» — не «000» внутри сумм
+                spans = [sp for sp in spans if body_[max(0, sp[0] - 2):sp[0]] == "№ "]
             if spans:
                 key = SW.DUMMY_KEYS.get(name, "")
                 if key == "contract_no" and not re.match(r"[А-ЯЁA-Z]", text):
@@ -11095,7 +11252,7 @@ class WordFillPage(QDialog):
             rows += self._filled_rows(taken, rows)
         rows += self._highlight_rows(taken)
         if self.wd.highlights:                           # в шаблоне поля помечены жёлтым — догадки о подписях не нужны
-            rows = [r for r in rows if r["kind"] not in ("tail", "cell")]
+            rows = [r for r in rows if r["kind"] not in ("tail", "cell") + (("blank",) if SW.PRIVATE else ())]
         rows.sort(key=lambda r: (bool(r["current"]), r["cursors"][0].selectionStart()))
         # номер этого документа: первое по тексту поле-номер (заголовок «ДОГОВОР № …», «Счёт № …»)
         nums = [r for r in rows if r["key"] == "doc_no" or (r["kind"] == "dummy" and r["dummy"] == "Номер договора")]
@@ -11167,7 +11324,11 @@ class WordFillPage(QDialog):
             if german:                                   # документ на немецком: что вписано по-русски — переводится
                 lab = ((labels[0] if labels else "") + " " + low).lower()
                 de_kind = "text"
-                for pat, k_, dk in ((r"\bname\b", "fio", "name"), (r"nric|pass|ausweis", "passport", "text"),
+                for pat, k_, dk in ((r"\bname\b" + (r"|familienname" if SW.PRIVATE else ""), "fio", "name"),
+                                    (r"nric|pass|ausweis", "passport", "text"),
+                                    (r"stra(?:ß|ss)e:\s*russland" if SW.PRIVATE else r"(?!)", "address", "addr"),
+                                    (r"\btelefon\b" if SW.PRIVATE else r"(?!)", "phone", "text"),
+                                    (r"des fahrzeugs" if SW.PRIVATE else r"(?!)", "car", "text"),
                                     (r"adresse|anschrift", "address", "addr"), (r"marke|modell", "car", "text"),
                                     (r"\bvin\b|fahrgestell", "vin", "text"), (r"farbe", "color", "color"),
                                     (r"kraftstoff", "engine_type", "fuel"), (r"getriebe", "gearbox", "gear")):
@@ -11179,7 +11340,7 @@ class WordFillPage(QDialog):
                         key = "de_volume"
                     elif re.search(r"sitzpl", lab):       # число мест — из акта осмотра (через карточку клиента)
                         key = "seats"
-                    elif re.search(r"kilometer|laufleistung", lab):
+                    elif re.search(r"kilometer|laufleistung" + (r"|fahrleistung" if SW.PRIVATE else ""), lab):
                         key = "de_km"
                     elif re.search(r"herstellungsjahr|baujahr|erstzulassung", lab) or re.search(r"\d{2}/\d{0,2}\s*$", low):
                         key = "de_year2" if len(text) <= 2 else "de_year"
@@ -11193,7 +11354,7 @@ class WordFillPage(QDialog):
                 lab_ = ((labels[0] if labels else "") + " ").lower()
                 if re.search(r"kw\s*\(\s*$", low):
                     row["calc"] = "ps"
-                elif "leistung" in lab_:
+                elif "leistung" in lab_ and not (SW.PRIVATE and "fahrleistung" in lab_):
                     row["calc"] = "kw"
                 elif "restbetrag" in lab_:
                     row["calc"] = "rest"
@@ -11642,9 +11803,133 @@ class WordFillPage(QDialog):
             none.setObjectName("hint")
             none.setWordWrap(True)
             v.addWidget(none)
+        if getattr(self, "_photo_tbl", None) is not None and not self._tpl_mode:
+            self._photo_block(v)
         v.addStretch(1)
         self.sc.setWidget(holder)
         self._count()
+
+    # ---- фото автомобиля в таблицу документа (Private)
+    def _photo_block(self, v):
+        v.addSpacing(10)
+        t = QLabel("ФОТО АВТОМОБИЛЯ")
+        t.setObjectName("paneltitle")
+        v.addWidget(t)
+        hint = QLabel("Щёлкните клетку и нажмите Ctrl+V — вставится фото из буфера. "
+                      "Можно перетащить файлы или выбрать их кнопкой. Клетки — как в таблице документа.")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        v.addWidget(hint)
+        grid = QGridLayout()
+        grid.setSpacing(5)
+        self._photo_cells = {}
+        rows_, cols_ = self._photo_shape
+        for r in range(rows_):
+            for c in range(cols_):
+                cell = PhotoCell(self, (r, c))
+                cell.set_photo(self._photos.get(f"{r},{c}", ""))
+                grid.addWidget(cell, r, c)
+                self._photo_cells[(r, c)] = cell
+        v.addLayout(grid)
+        brow = QHBoxLayout()
+        brow.setSpacing(6)
+        for text, tip, slot in (("Вставить", "Вставить фото из буфера в выбранную клетку (Ctrl+V)",
+                                 lambda: self._photo_paste(self._photo_sel)),
+                                ("Из файлов…", "Выбрать одно или несколько фото — встанут по порядку в пустые клетки",
+                                 lambda: self._photo_files(self._photo_sel)),
+                                ("Очистить", "Убрать все фото из таблицы", self._photo_clear)):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _=False, f=slot: f())
+            brow.addWidget(b, 1)
+        v.addLayout(brow)
+        self.lbl_photo = QLabel("")
+        self.lbl_photo.setObjectName("hint")
+        v.addWidget(self.lbl_photo)
+        self._photo_note()
+
+    def _photo_note(self):
+        if hasattr(self, "lbl_photo"):
+            n, total = len(self._photos), self._photo_shape[0] * self._photo_shape[1]
+            self.lbl_photo.setText(f"Фото: {n} из {total} — встанут в документ при сохранении" if n else "")
+
+    def _photo_pick(self, key):
+        old, self._photo_sel = self._photo_sel, key
+        for k in (old, key):
+            if k in self._photo_cells:
+                self._photo_cells[k].update()
+
+    def _photo_next(self, after=None):
+        """Следующая пустая клетка после after (или первая пустая)."""
+        keys = sorted(self._photo_cells)
+        start = keys.index(after) + 1 if after in keys else 0
+        for k in keys[start:] + keys[:start]:
+            if f"{k[0]},{k[1]}" not in self._photos:
+                return k
+        return None
+
+    def _photo_set(self, key, path):
+        if key not in self._photo_cells:
+            return
+        if path:
+            self._photos[f"{key[0]},{key[1]}"] = path
+        else:
+            self._photos.pop(f"{key[0]},{key[1]}", None)
+        self._photo_cells[key].set_photo(path)
+        self._photo_note()
+
+    def _photo_paste(self, key=None):
+        key = key if key in self._photo_cells else self._photo_next()
+        if key is None:
+            self._say("Все клетки уже с фото — уберите лишнее (Del) или выберите клетку", warn=True)
+            return
+        md = QApplication.clipboard().mimeData()
+        img = QImage()
+        if md is not None and md.hasImage():
+            img = QImage(md.imageData())
+        elif md is not None and md.hasUrls():
+            paths = [u.toLocalFile() for u in md.urls() if u.isLocalFile()]
+            if paths:
+                self._photo_put_files(key, paths)
+                return
+        if img.isNull():
+            self._say("В буфере обмена нет фото: скопируйте фото (правая кнопка → «Копировать изображение» или Ctrl+C) "
+                      "и нажмите Ctrl+V ещё раз", warn=True)
+            return
+        self._photo_set(key, photo_store(img))
+        nxt = self._photo_next(key)
+        if nxt is not None:                              # следующее фото — в следующую пустую клетку
+            self._photo_pick(nxt)
+            self._photo_cells[nxt].setFocus()
+
+    def _photo_put_files(self, key, paths):
+        """Фото из файлов — по порядку: первое в выбранную клетку, остальные — в следующие пустые."""
+        bad = 0
+        for path in paths:
+            img = QImage(path)
+            if img.isNull():
+                bad += 1
+                continue
+            if key is None:
+                self._say("Пустых клеток больше нет — часть фото не вставлена", warn=True)
+                break
+            self._photo_set(key, photo_store(img))
+            key = self._photo_next(key)
+        if key is not None:
+            self._photo_pick(key)
+        if bad:
+            self._say(f"Не открылось как фото: {bad} файл(а)", warn=True)
+
+    def _photo_files(self, key=None):
+        paths, _ = QFileDialog.getOpenFileNames(self, "Фото автомобиля", self.client_dir or self.win.current_dir(),
+                                                "Фото (*.jpg *.jpeg *.png *.webp *.bmp)")
+        if paths:
+            self._photo_put_files(key if key in self._photo_cells else self._photo_next(), paths)
+
+    def _photo_clear(self):
+        if self._photos and QMessageBox.question(self, "Фото", "Убрать все фото из таблицы?") == QMessageBox.Yes:
+            for k in list(self._photo_cells):
+                self._photo_set(k, "")
 
     EXTRA_NAMES = ("Русификация", "ГЛОНАСС", "Сертификация", "Зимняя резина", "Доставка до двери", "Страхование")
 
@@ -12333,6 +12618,14 @@ class WordFillPage(QDialog):
             n = fresh.save(out, edits=edits, services=services, tradein=tradein,
                            total_par=tot_["field"].par if (services or tradein) else None,
                            align=bool(settings_load().get("word_align_sign", True)))
+            cols_, rows_ = getattr(self, "_photo_cols", []), getattr(self, "_photo_rows", [])
+            photos = {}
+            for k, p_ in getattr(self, "_photos", {}).items():
+                r_, c_ = (int(x) for x in k.split(","))
+                if os.path.isfile(p_) and c_ < len(cols_) and r_ < len(rows_):
+                    photos[(rows_[r_], cols_[c_])] = p_          # клетка в панели → клетка таблицы (без промежутков)
+            if photos and getattr(self, "_photo_tbl", None) is not None:
+                n += SW.insert_photos(out, self._photo_tbl, photos)
         except PermissionError:
             QMessageBox.warning(self, "Редактор Word", "Не удалось записать файл — он открыт в Word. "
                                                        "Закройте его там и повторите.")
@@ -18907,7 +19200,7 @@ class MainWindow(QMainWindow):
         dlg = UpdateDialog(info, self)
         if dlg.exec() != QDialog.Accepted:
             return
-        url = info.get("setup_canon" if EDITION == "canon" else "setup") or ""
+        url = info.get(EDITION_SETUP[0]) or ""
         if not INSTALLED or not url or sys.platform != "win32":
             # программа запущена не из установленной копии — открываем страницу релиза
             from PySide6.QtGui import QDesktopServices
@@ -24543,6 +24836,13 @@ def main():
     icon_file = find_resource("icon.png") or resource_path("icon.png")
     if os.path.exists(icon_file):
         app.setWindowIcon(QIcon(icon_file))
+    def _private_kit_size():
+        try:
+            import stamp_tpl_kit_private
+            return len(stamp_tpl_kit_private.TEMPLATES)
+        except Exception:
+            return 0
+
     if "--selftest" in sys.argv:
         win = MainWindow()
         app.processEvents()
@@ -24554,7 +24854,7 @@ def main():
             except Exception:
                 guide_n = 0
             f.write(f"OK {APP_VERSION} {EDITION} scanner={scanner_backend()} guide={guide_n} "
-                    f"ai={len(AI.PROVIDERS)} keys={len(AI.builtin_keys())} ocr={AI.selftest_ocr()} word={SW.selftest()} cloud={CLOUD.selftest()} act={'ok' if ACT.selftest() else 'fail'} license={'ok' if LIC.selftest() else 'fail'} tools={'ok' if TOOLS.selftest() else 'fail'} pdf2docx={AI.selftest_pdf2docx()} decline={DECL.selftest_text()} calc={'ok' if CUSTOMS.selftest() else 'fail'} conv={AI.selftest_convert()} inst={'ok' if INST.selftest() else 'fail'} tpl={len(__import__('stamp_tpl_kit').TEMPLATES)}")
+                    f"ai={len(AI.PROVIDERS)} keys={len(AI.builtin_keys())} ocr={AI.selftest_ocr()} word={SW.selftest()} cloud={CLOUD.selftest()} act={'ok' if ACT.selftest() else 'fail'} license={'ok' if LIC.selftest() else 'fail'} tools={'ok' if TOOLS.selftest() else 'fail'} pdf2docx={AI.selftest_pdf2docx()} decline={DECL.selftest_text()} calc={'ok' if CUSTOMS.selftest() else 'fail'} conv={AI.selftest_convert()} inst={'ok' if INST.selftest() else 'fail'} tpl={len(__import__('stamp_tpl_kit').TEMPLATES)} tplp={_private_kit_size()}")
         sys.exit(0)
     install_window_chrome(app)                   # диалоги — в стиле программы
     if not license_gate():                       # без действующего ключа программа не открывается

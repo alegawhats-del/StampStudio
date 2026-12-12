@@ -7,3 +7,4 @@ __pycache__/
 *.spec
 installed.flag
 keys.bin
+stamp_studio_private.py

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Пишет version.json для указанной версии: ссылки на оба установщика из Release + заметки из NOTES.md."""
+"""Пишет version.json для указанной версии: ссылки на все три установщика из Release + заметки из NOTES.md."""
 import datetime
 import json
 import sys
@@ -18,6 +18,7 @@ data = {
     "notes": notes,
     "setup": f"{base}/StampStudio-Setup-{ver}.exe",
     "setup_canon": f"{base}/StampStudioCanon-Setup-{ver}.exe",
+    "setup_private": f"{base}/StampStudioPrivate-Setup-{ver}.exe",
 }
 with open("version.json", "w", encoding="utf-8") as f:
     json.dump(data, f, ensure_ascii=False, indent=2)

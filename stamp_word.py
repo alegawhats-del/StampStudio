@@ -310,6 +310,12 @@ RE_DATE_SET = re.compile(r"«\s*(\d{1,2})\s*»\s*(" + "|".join(MONTHS) + r")\s*(
 RE_DATE_LINE = re.compile(r"^(г\.\s*\S.*?\S)(\s{8,})(«[^»]{1,4}»\s+\S+\s+\d{4}\s+года)(\s*)$")
 LINE_BREAK = " "                                  # перенос строки внутри абзаца (в файле — <w:br/>)
 RE_INITIALS = re.compile(r"[А-ЯЁ][а-яё]+\s+[А-ЯЁ]\.\s?[А-ЯЁ]\.")
+PRIVATE = False                 # Stamp Studio Private: правила для шаблонов ЛИ-КАРС (у основной версии и Canon выключены)
+# образцы в шаблонах ЛИ-КАРС: имя заглавными, номер договора без букв («№ 000»)
+DUMMY_PATTERNS_PRIVATE = (
+    ("ФИО", r"ИВАНОВ(?:А)? ИВАН(?:А)? ИВАНОВИЧ(?:А)?"),
+    ("Номер договора", r"(?<=№ )000(?![\d\u00a0 ]?\d)"),
+)
 DUMMY_PATTERNS = (
     ("ФИО", r"Иванов(?:а)? Иван(?:а)? Иванович(?:а)?"),
     ("ФИО коротко", r"Иванов(?:а)? И\.\s?И\."),
@@ -436,6 +442,109 @@ def add_delivery_row(doc, value="") -> int:
                 if m:
                     put(c[0], f"{m.group(1)}{int(m.group(2)) + 1}{m.group(3)}{m.group(4)}")
         n += 1
+    return n
+
+
+def photo_tables(doc):
+    """Таблицы для фото автомобиля: все клетки пустые, не меньше 2×2, перед таблицей — слово «Фото»
+    («Приложение №2 · Фото приобретаемого ТС»). [(номер таблицы среди таблиц документа, [строки для фото], [столбцы для фото])].
+    Узкие строки и столбцы-промежутки между фото (меньше трети самых больших) клетками для фото не считаются."""
+    out = []
+    tbls = [t for t in doc.element.body if t.tag == TBL]
+    for k, tbl in enumerate(tbls):
+        rows = [r for r in tbl if r.tag == TR]
+        cells = [[c for c in r if c.tag == TC] for r in rows]
+        if len(rows) < 2 or not cells or min(len(c) for c in cells) < 2:
+            continue
+        if any("".join(x.text or "" for x in c.iter(T)).strip() for row in cells for c in row):
+            continue
+        prev, seen = tbl.getprevious(), 0
+        hit = False
+        while prev is not None and seen < 5:
+            if prev.tag == P:
+                txt = "".join(x.text or "" for x in prev.iter(T)).strip()
+                if txt:
+                    seen += 1
+                    if re.search(r"\bфото", txt, re.I):
+                        hit = True
+                        break
+            elif prev.tag == TBL:
+                break
+            prev = prev.getprevious()
+        if hit:
+            grid = tbl.find(f"{{{W}}}tblGrid")
+            widths = []
+            for gc in (grid.findall(f"{{{W}}}gridCol") if grid is not None else []):
+                try:
+                    widths.append(int(gc.get(f"{{{W}}}w") or 0))
+                except ValueError:
+                    widths.append(0)
+            ncol = max(len(c) for c in cells)
+            if len(widths) != ncol or not max(widths):
+                widths = [1] * ncol
+            use = [i for i, wd in enumerate(widths) if wd >= max(widths) / 3]
+            heights = []
+            for tr in rows:
+                th = tr.find(f"{{{W}}}trPr/{{{W}}}trHeight")
+                try:
+                    heights.append(int(th.get(f"{{{W}}}val")) if th is not None else 0)
+                except (TypeError, ValueError):
+                    heights.append(0)
+            use_rows = [i for i, h in enumerate(heights) if not max(heights) or h >= max(heights) / 3]
+            out.append((k, use_rows, use))
+    return out
+
+
+def insert_photos(path, table_no, photos):
+    """Вставить фото в клетки таблицы: photos = {(строка, столбец): файл картинки}. Фото вписывается в клетку
+    целиком, с сохранением пропорций; высота строки — так, чтобы вся таблица уместилась на странице."""
+    from docx import Document
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.shared import Emu
+    from PIL import Image
+    d = Document(path)
+    tbl = d.tables[table_no]
+    nrows = len(tbl.rows)
+    sec = d.sections[-1]
+    usable_h = int(sec.page_height - sec.top_margin - sec.bottom_margin)
+    usable_w = int(sec.page_width - sec.left_margin - sec.right_margin)
+    used_rows = sorted({r for r, _c in photos}) or [0]
+    row_h = int(usable_h * 0.80 / max(1, nrows)) - 91440            # место под заголовок приложения и подписи
+    n = 0
+    for (r, c), img in sorted(photos.items()):
+        try:
+            cell = tbl.cell(r, c)
+        except IndexError:
+            continue
+        tcw = cell._tc.tcPr.find(f"{{{W}}}tcW") if cell._tc.tcPr is not None else None
+        try:
+            cw = int(tcw.get(f"{{{W}}}w")) * 635 if tcw is not None and tcw.get(f"{{{W}}}type") in (None, "dxa") else 0
+        except (TypeError, ValueError):
+            cw = 0
+        cw = cw or usable_w // max(1, len(tbl.rows[r].cells))
+        th = tbl.rows[r]._tr.find(f"{{{W}}}trPr/{{{W}}}trHeight")
+        try:
+            rh = int(th.get(f"{{{W}}}val")) * 635 if th is not None else 0     # высота строки задана в шаблоне
+        except (TypeError, ValueError):
+            rh = 0
+        w_max, h_max = max(360000, cw - 182880), max(360000, (rh - 144000) if rh else row_h)   # поля клетки ~0.25 см
+        with Image.open(img) as im:
+            iw, ih = im.size
+        k = min(w_max / iw, h_max / ih)
+        par = cell.paragraphs[0]
+        for extra in cell.paragraphs[1:]:
+            extra._p.getparent().remove(extra._p)
+        for run in list(par.runs):
+            run._r.getparent().remove(run._r)
+        par.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        pf = par.paragraph_format
+        pf.space_before = pf.space_after = Emu(0)
+        pf.line_spacing = 1.0
+        from docx.enum.table import WD_ALIGN_VERTICAL
+        cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+        par.add_run().add_picture(img, width=Emu(int(iw * k)), height=Emu(int(ih * k)))
+        n += 1
+    d.save(path)
     return n
 
 
@@ -661,6 +770,7 @@ class WordDoc:
                     if re.search(r"[A-Za-zА-Яа-яЁё]{2,}", near):
                         break
                     near = ""
+            prev_end = 0
             for a, b, col in spans:
                 while a < b and text[a] in " \t\u00a0\n":
                     a += 1
@@ -669,6 +779,9 @@ class WordDoc:
                 if b <= a:
                     continue
                 before = re.sub(r"\s+", " ", text[:a][-60:]).strip()
+                if PRIVATE and len(re.sub(r"[\s:]+", "", text[prev_end:a])) >= 3:
+                    before = re.sub(r"\s+", " ", text[prev_end:a]).strip()   # несколько полей в строке: подпись — своя
+                prev_end = b
                 label = before if len(before) >= 3 else re.sub(r"^\d+\.?\s+", "", near)
                 label = re.sub(r"[\s:(«\"№]+$", "", label)[-46:].strip()
                 out.append({"par": i, "start": a, "end": b, "text": text[a:b], "label": label,
@@ -696,7 +809,7 @@ class WordDoc:
         """[(название, текст-образец, сколько раз встречается)] — в порядке появления."""
         full = [self.text(i) for i in range(len(self.pars))]
         seen, out = {}, []
-        for name, pat in DUMMY_PATTERNS:
+        for name, pat in DUMMY_PATTERNS + (DUMMY_PATTERNS_PRIVATE if PRIVATE else ()):
             rx = re.compile(pat)
             for t in full:
                 for m in rx.finditer(t):
@@ -1208,10 +1321,25 @@ TRADEIN_ROWS = (("model", "Марка и модель автомобиля"), ("
                 ("owners", "Кол. Владельцев"), ("price", "Оценочная стоимость автомобиля"))
 
 
+# только в Private: подписи из шаблонов ЛИ-КАРС
+_GUESS_PRIVATE = ((r"прописк\w*\W*$", "address"),)
+_GUESS_LABEL_PRIVATE = ((r"^цвет$", "color"), (r"тип топлива", "engine_type"), (r"^прописк", "address"))
+_GUESS_SUM_PRIVATE = ((r"стоимость всех услуг[^—]*составляет\s*$", "sum_total"), (r"растаможки[^—]*—\s*$", "sum_customs"),
+                      (r"стоимость автомобиля\s*—\s*$", "sum_car"), (r"услуги исполнителя\s*—\s*$", "sum_fee"))
+
+
+def guess_sum(before):
+    """Чья сумма в строке «Стоимость …» (шаблоны ЛИ-КАРС, только Private)."""
+    if not PRIVATE:
+        return ""
+    s = re.sub(r"\s+", " ", str(before or "").lower())
+    return next((key for pat, key in _GUESS_SUM_PRIVATE if re.search(pat, s)), "")
+
+
 def guess_label(label):
     """По названию строки таблицы («Марка и модель автомобиля») понять, что это за значение."""
     s = re.sub(r"[\s_]+", " ", re.sub(r"^\d+\.?\s+", "", str(label or "").lower())).strip(" :")
-    for pat, key in _GUESS_LABEL:
+    for pat, key in (_GUESS_LABEL_PRIVATE if PRIVATE else ()) + _GUESS_LABEL:
         if re.search(pat, s):
             return key
     return ""
@@ -1220,7 +1348,7 @@ def guess_label(label):
 def guess_key(before):
     """По словам перед пустым местом понять, что туда вписывается («паспорт ___» → passport)."""
     s = re.sub(r"[\s_]+", " ", str(before or "").lower()).strip()
-    for pat, key in _GUESS:
+    for pat, key in (_GUESS_PRIVATE if PRIVATE else ()) + _GUESS:
         if re.search(pat, s):
             return key
     return ""

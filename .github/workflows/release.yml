@@ -59,7 +59,7 @@ jobs:
           FREE_KEYS: ${{ secrets.FREE_KEYS }}
         run: python tools/pack_keys.py
 
-      - name: Build exe (PyInstaller) - both editions
+      - name: Build exe (PyInstaller) - three editions
         if: steps.ver.outputs.exists == 'false'
         shell: pwsh
         run: |
@@ -78,17 +78,22 @@ jobs:
             "--exclude-module", "PyQt6", "--exclude-module", "PySide2", "--exclude-module", "tkinter"
           )
           if (Test-Path keys.bin) { $common += @("--add-data", "keys.bin;.") }
-          pyinstaller @common --name StampStudio stamp_studio.py
+          # шаблоны ЛИ-КАРС нужны только Private
+          pyinstaller @common --exclude-module stamp_tpl_kit_private --name StampStudio stamp_studio.py
           if (-not (Test-Path dist/StampStudio/StampStudio.exe)) { Write-Error "main exe not built"; exit 1 }
-          pyinstaller @common --name StampStudioCanon --add-data "mascot.png;." stamp_studio_canon.py
+          pyinstaller @common --exclude-module stamp_tpl_kit_private --name StampStudioCanon --add-data "mascot.png;." stamp_studio_canon.py
           if (-not (Test-Path dist/StampStudioCanon/StampStudioCanon.exe)) { Write-Error "canon exe not built"; exit 1 }
+          python tools/make_private.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          pyinstaller @common --hidden-import stamp_tpl_kit_private --name StampStudioPrivate stamp_studio_private.py
+          if (-not (Test-Path dist/StampStudioPrivate/StampStudioPrivate.exe)) { Write-Error "private exe not built"; exit 1 }
 
       - name: Self-test of built exe files
         if: steps.ver.outputs.exists == 'false'
         shell: pwsh
         run: |
           $out = Join-Path $env:TEMP "stampstudio_selftest.txt"
-          foreach ($exe in @("dist/StampStudio/StampStudio.exe", "dist/StampStudioCanon/StampStudioCanon.exe")) {
+          foreach ($exe in @("dist/StampStudio/StampStudio.exe", "dist/StampStudioCanon/StampStudioCanon.exe", "dist/StampStudioPrivate/StampStudioPrivate.exe")) {
             if (Test-Path $out) { Remove-Item $out }
             $p = Start-Process -FilePath $exe -ArgumentList "--selftest" -PassThru
             if (-not $p.WaitForExit(120000)) { $p.Kill(); Write-Error "$exe selftest timed out"; exit 1 }
@@ -108,11 +113,13 @@ jobs:
             if ($txt -notmatch "calc=ok") { Write-Error "Customs calculator is broken in ${exe} - $txt"; exit 1 }
             if ($txt -notmatch "inst=ok") { Write-Error "Installment calculator is broken in ${exe} - $txt"; exit 1 }
             if ($txt -notmatch "tpl=6") { Write-Error "Bundled templates are missing in ${exe} - $txt"; exit 1 }
+            $wantp = if ($exe -like "*Private*") { "tplp=2" } else { "tplp=0" }
+            if ($txt -notmatch $wantp) { Write-Error "LI-KARS templates: expected $wantp in ${exe} - $txt"; exit 1 }
             if ($txt -notmatch "conv=ok") { Write-Error "Converter is broken in ${exe} - $txt"; exit 1 }
             if ($txt -notmatch "pdf2docx=ok") { Write-Error "PDF to Word is broken in ${exe} - $txt"; exit 1 }
           }
 
-      - name: Inno Setup - both installers
+      - name: Inno Setup - three installers
         if: steps.ver.outputs.exists == 'false'
         shell: pwsh
         run: |
@@ -121,6 +128,8 @@ jobs:
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /Q /DAppVersion=${{ steps.ver.outputs.ver }} installer.iss
           if ($LASTEXITCODE -ne 0) { exit 1 }
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /Q /DAppVersion=${{ steps.ver.outputs.ver }} /DCanon installer.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /Q /DAppVersion=${{ steps.ver.outputs.ver }} /DPrivate installer.iss
           if ($LASTEXITCODE -ne 0) { exit 1 }
           Get-ChildItem installer_out
 
@@ -143,6 +152,7 @@ jobs:
           files: |
             installer_out/StampStudio-Setup-${{ steps.ver.outputs.ver }}.exe
             installer_out/StampStudioCanon-Setup-${{ steps.ver.outputs.ver }}.exe
+            installer_out/StampStudioPrivate-Setup-${{ steps.ver.outputs.ver }}.exe
 
       - name: Update version.json on main
         if: steps.ver.outputs.exists == 'false'

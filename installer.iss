@@ -1,6 +1,7 @@
 ﻿; Stamp Studio — скрипт Inno Setup 6. Собирается конвейером GitHub Actions.
 ;   ISCC /DAppVersion=6.2.0 installer.iss                -> StampStudio-Setup-6.2.0.exe
 ;   ISCC /DAppVersion=6.2.0 /DCanon installer.iss        -> StampStudioCanon-Setup-6.2.0.exe
+;   ISCC /DAppVersion=6.2.0 /DPrivate installer.iss      -> StampStudioPrivate-Setup-6.2.0.exe
 #ifndef AppVersion
   #define AppVersion "6.2.0"
 #endif
@@ -11,11 +12,19 @@
   #define OutBase "StampStudioCanon-Setup"
   #define AppGuid "{{B4E1A0C2-6F3D-4E7A-9C15-2D8F0A7B3E61}"
 #else
-  #define AppName "Stamp Studio"
-  #define AppExe "StampStudio.exe"
-  #define DistDir "dist\StampStudio"
-  #define OutBase "StampStudio-Setup"
-  #define AppGuid "{{A9D27F54-1C8E-4B36-8F0A-5E3C7D9B2A40}"
+  #ifdef Private
+    #define AppName "Stamp Studio Private"
+    #define AppExe "StampStudioPrivate.exe"
+    #define DistDir "dist\StampStudioPrivate"
+    #define OutBase "StampStudioPrivate-Setup"
+    #define AppGuid "{{199DC0D2-F078-4F2D-837B-541AD127CC1F}"
+  #else
+    #define AppName "Stamp Studio"
+    #define AppExe "StampStudio.exe"
+    #define DistDir "dist\StampStudio"
+    #define OutBase "StampStudio-Setup"
+    #define AppGuid "{{A9D27F54-1C8E-4B36-8F0A-5E3C7D9B2A40}"
+  #endif
 #endif
 
 [Setup]
