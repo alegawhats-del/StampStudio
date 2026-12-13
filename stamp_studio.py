@@ -612,7 +612,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.26.4"
+APP_VERSION = "6.26.5"
 EDITION = "main"                 # main — основная, canon — для сканеров Canon, private — из main (tools/make_private.py)
 EDITION_NAMES = {"canon": "Canon", "private": "Private"}  # private — своя версия для одного менеджера (на основе main)
 APP_TITLE = "Stamp Studio" + (" " + EDITION_NAMES[EDITION] if EDITION in EDITION_NAMES else "")
@@ -794,7 +794,8 @@ def draft_list() -> list:
             with open(os.path.join(DRAFT_DIR, n), "r", encoding="utf-8") as f:
                 d = json.load(f)
             if isinstance(d, dict) and d.get("tpl") and not (
-                    EDITION != "private" and os.path.basename(str(d["tpl"])).lower() in tpl_hidden()):
+                    EDITION != "private" and (os.path.basename(str(d["tpl"])).lower() in tpl_hidden()
+                                              or tpl_foreign(str(d["tpl"])))):
                 d["id"] = n[:-5]
                 out.append(d)
         except Exception:
@@ -861,17 +862,46 @@ def tpl_list() -> list:
     except OSError:
         return []
     if EDITION != "private":                     # папка шаблонов общая: чужие шаблоны другой редакции не показываем
-        hid = tpl_hidden()
-        names = [n for n in names if n.lower() not in hid]
+        names = [n for n in names if not tpl_not_mine(n)]
     return [(os.path.splitext(n)[0], os.path.join(TPL_DIR, n)) for n in sorted(names, key=str.lower)]
+
+
+TPL_HIDDEN_JSON = os.path.join(TPL_DIR, ".hidden.json")   # отдельный файл: настройки перезаписываются целиком
+_foreign_cache = {}
+
+
+def tpl_foreign(path) -> bool:
+    """Файл — шаблон из комплекта другой редакции (по отпечатку содержимого), правленный или нет."""
+    try:
+        import hashlib
+        import stamp_tpl_marks
+        stt = os.stat(path)
+        key = (path, stt.st_mtime_ns, stt.st_size)
+        if key not in _foreign_cache:
+            with open(path, "rb") as f:
+                _foreign_cache[key] = hashlib.sha1(f.read()).hexdigest() in stamp_tpl_marks.SHAS
+        return _foreign_cache[key]
+    except Exception:
+        return False
+
+
+def tpl_not_mine(name) -> bool:
+    """Шаблон другой редакции: эта его не показывает и не правит."""
+    return EDITION != "private" and (name.lower() in tpl_hidden() or tpl_foreign(os.path.join(TPL_DIR, name)))
 
 
 def tpl_hidden() -> set:
     """Шаблоны, которые завела себе другая редакция программы (имена файлов в нижнем регистре)."""
+    out = set()
     try:
-        return {str(x).lower() for x in (settings_load().get("tpl_hidden") or [])}
+        out |= {str(x).lower() for x in (read_json_strict(TPL_HIDDEN_JSON, []) or [])}
     except Exception:
-        return set()
+        pass
+    try:
+        out |= {str(x).lower() for x in (settings_load().get("tpl_hidden") or [])}
+    except Exception:
+        pass
+    return out
 
 
 def tpl_hidden_sync() -> None:
@@ -889,6 +919,12 @@ def tpl_hidden_sync() -> None:
     if hid != list(st.get("tpl_hidden") or []):
         st["tpl_hidden"] = hid
         settings_save(st)
+    try:
+        if hid != list(read_json_strict(TPL_HIDDEN_JSON, []) or []):
+            os.makedirs(TPL_DIR, exist_ok=True)
+            write_json_whole(TPL_HIDDEN_JSON, hid)
+    except Exception:
+        pass
 
 
 def tpl_companies() -> list:
@@ -1105,6 +1141,8 @@ def tpl_same_text(force=False) -> int:
         fresh, names = [], []
     for name in names:
         path = os.path.join(TPL_DIR, name)
+        if tpl_not_mine(name):
+            continue
         try:
             with open(path, "rb") as fh:
                 have = fh.read()
@@ -1141,7 +1179,8 @@ def tpl_fix_texts(force=False) -> int:
     except OSError:
         names = []
     for name in names:
-        n += tpl_fix_file(os.path.join(TPL_DIR, name))
+        if not tpl_not_mine(name):
+            n += tpl_fix_file(os.path.join(TPL_DIR, name))
     st = settings_load()
     st["tpl_fix"] = TPL_FIXES
     settings_save(st)

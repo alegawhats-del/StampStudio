@@ -67,7 +67,7 @@ jobs:
             "--noconfirm", "--clean", "--windowed", "--onedir", "--log-level", "WARN",
             "--icon", "icon.ico", "--add-data", "icon.png;.", "--add-data", "docs;docs",
             "--hidden-import", "win32com.client", "--hidden-import", "pythoncom", "--hidden-import", "pywintypes",
-            "--collect-data", "docx", "--hidden-import", "lxml._elementpath",
+            "--collect-data", "docx", "--hidden-import", "lxml._elementpath", "--hidden-import", "stamp_tpl_marks",
             "--collect-submodules", "pymongo", "--collect-submodules", "dns", "--hidden-import", "win32crypt",
             "--collect-submodules", "pdf2docx",
             "--collect-data", "petrovich", "--collect-data", "pymorphy3_dicts_ru", "--hidden-import", "pymorphy3_dicts_ru",
