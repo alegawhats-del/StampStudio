@@ -612,7 +612,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.26.5"
+APP_VERSION = "6.26.6"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon, private — из main (tools/make_private.py)
 EDITION_NAMES = {"canon": "Canon", "private": "Private"}  # private — своя версия для одного менеджера (на основе main)
 APP_TITLE = "Stamp Studio" + (" " + EDITION_NAMES[EDITION] if EDITION in EDITION_NAMES else "")
@@ -12804,6 +12804,10 @@ class WordFillPage(QDialog):
         num_ = own_["edit"].text().strip() if own_ is not None else ""
         if base.lower().startswith("договор") and num_:      # «Договор №БМ-629 Орешкина Т. В.»
             name = " ".join(x for x in (f"Договор №{num_}", who_short) if x)
+        elif EDITION == "private" and re.match(r"сч[её]т\b", base, re.I) and num_:
+            car_ = next((r["edit"].text().strip() for r in self.rows
+                         if r["key"] == "car" and r["edit"] is not None and r["edit"].text().strip()), "") or vals.get("car", "")
+            name = f"Счет № {num_} на оплату Таможенной пошлины на ввоз автомобиля {car_}".strip()
         elif name == base:
             who = vals.get("fio_short") or vals.get("fio") or ""
             name = f"{base} — {who}" if who else f"{base} (заполнен)"
