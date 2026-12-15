@@ -612,7 +612,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.26.7"
+APP_VERSION = "6.26.8"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon, private — из main (tools/make_private.py)
 EDITION_NAMES = {"canon": "Canon", "private": "Private"}  # private — своя версия для одного менеджера (на основе main)
 APP_TITLE = "Stamp Studio" + (" " + EDITION_NAMES[EDITION] if EDITION in EDITION_NAMES else "")
@@ -2184,12 +2184,24 @@ class EditorView(QGraphicsView):
         return inv.map(event.position()) if ok else self.mapToScene(event.position().toPoint())
 
     @staticmethod
-    def _pen_time(event):
+    def _pen_time(event, _clk={}):
+        """Время события для плавности — свои часы, без скачков.
+        Метка Windows хороша, когда программа занята и события приходят пачкой. Но у части перьев и планшетов
+        она бывает нулевой, скачет или идёт в другом масштабе — тогда перо решает, что прошла вечность,
+        и линия рывком догоняет руку (плавности нет). Такой метке не верим — берём настоящие часы."""
+        wall = time.perf_counter()
         try:
-            ts = int(event.timestamp())
+            ts = int(event.timestamp()) / 1000.0
         except Exception:
-            ts = 0
-        return ts / 1000.0 if ts > 0 else time.perf_counter()
+            ts = 0.0
+        if not _clk:
+            _clk.update(t=wall, ts=ts, wall=wall)
+            return wall
+        d_wall = max(0.0, wall - _clk["wall"])
+        d_ts = ts - _clk["ts"]
+        d = d_ts if (ts > 0 and _clk["ts"] > 0 and 0.0 <= d_ts <= d_wall + 0.02) else d_wall
+        _clk.update(t=_clk["t"] + d, ts=ts, wall=wall)
+        return _clk["t"]
 
     def _pen_dirty(self, pts, extra=None):
         """Перерисовать только кусок вокруг новых точек — не всю страницу со всеми штрихами."""
