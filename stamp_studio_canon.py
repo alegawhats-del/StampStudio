@@ -612,7 +612,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.26.6"
+APP_VERSION = "6.26.7"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon, private — из main (tools/make_private.py)
 EDITION_NAMES = {"canon": "Canon", "private": "Private"}  # private — своя версия для одного менеджера (на основе main)
 APP_TITLE = "Stamp Studio" + (" " + EDITION_NAMES[EDITION] if EDITION in EDITION_NAMES else "")
@@ -11439,6 +11439,7 @@ class WordFillPage(QDialog):
             taken += spans
         if not tpl_is(self.path):                        # готовый документ: вписанные данные — тоже поля, правки идут в карточку
             rows += self._filled_rows(taken, rows)
+        rows, taken = self._free_buyer_line(rows, taken)
         rows += self._highlight_rows(taken)
         if self.wd.highlights:                           # в шаблоне поля помечены жёлтым — догадки о подписях не нужны
             rows = [r for r in rows if r["kind"] not in ("tail", "cell") and not (SW.PRIVATE and r["kind"] == "blank" and not r["key"])]
@@ -11473,6 +11474,29 @@ class WordFillPage(QDialog):
             self._phone_sync()
         self._paint_marks()
         self.lbl_info.setText(self._home)
+
+    def _free_buyer_line(self, rows, taken):
+        """«Иванов Иван Иванович, 0000000000, адрес регистрации» выделено одним куском — это одно поле
+        «покупатель» (ФИО, паспорт, прописка из карточки), а не отдельный образец ФИО внутри него."""
+        spans = []
+        for h in self.wd.highlights:
+            if h["text"].count(",") >= 2 and re.search(r"покупатель|заказчик", (h["label"] or "").lower()):
+                a, b = self.view.pos_of(h["par"], h["start"]), self.view.pos_of(h["par"], h["end"])
+                if a is not None and b is not None:
+                    spans.append((a, b))
+        if not spans:
+            return rows, taken
+        inside = lambda x, y: any(x < b and a < y for a, b in spans)
+        out = []
+        for r in rows:
+            keep = [k for k, c in enumerate(r["cursors"]) if not inside(c.selectionStart(), c.selectionEnd())]
+            if len(keep) != len(r["cursors"]):
+                if not keep:
+                    continue
+                for f in ("cursors", "fmts", "orig"):
+                    r[f] = [r[f][k] for k in keep]
+            out.append(r)
+        return out, [(x, y) for x, y in taken if not inside(x, y)]
 
     def _highlight_rows(self, taken):
         """Поля из жёлтого выделения: одинаковый текст в нескольких местах — одно поле."""
@@ -11633,7 +11657,7 @@ class WordFillPage(QDialog):
             if d_ and by_:
                 data["passport_issued"] = join_issued(d_, by_)      # всегда «дата, затем кем выдан»
         if data.get("fio"):                                # «ФИО, паспорт, адрес» одной строкой — для счёта
-            data.setdefault("buyer_line", ", ".join(x for x in (data.get("fio"), re.sub(r"\s+", "", data.get("passport", "")),
+            data.setdefault("buyer_line", ", ".join(x for x in (data.get("fio"), re.sub(r"\s+", " ", data.get("passport", "")).strip(),
                                                                  data.get("address")) if x))
         who = data.get("fio_short") or data.get("fio") or ""
         self.lbl_client.setText(("Клиент: " + who) if who else "Клиент: карточки нет")
