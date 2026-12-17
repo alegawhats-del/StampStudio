@@ -612,7 +612,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.26.9"
+APP_VERSION = "6.27.0"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon, private — из main (tools/make_private.py)
 EDITION_NAMES = {"canon": "Canon", "private": "Private"}  # private — своя версия для одного менеджера (на основе main)
 APP_TITLE = "Stamp Studio" + (" " + EDITION_NAMES[EDITION] if EDITION in EDITION_NAMES else "")
@@ -1738,6 +1738,16 @@ def pen_dense_live(st):
     return out + tail
 
 
+def pen_follow(smooth):
+    """Ползунок «Плавность» (0…1) → доля пути пера за шаг 8 мс. Отставание пера (постоянная времени):
+    0 — без отставания, середина ~50 мс, «плавно» ~105 мс, до упора ~125 мс (раньше «плавно» было ~40 мс)."""
+    s = max(0.0, min(1.0, float(smooth)))
+    if s <= 0.01:
+        return 1.0
+    tau = 0.004 + 0.12 * s ** 1.5
+    return 1.0 - math.exp(-LazyBrush.TICK / tau)
+
+
 class LazyBrush:
     """Перо тянется к руке с лёгким отставанием — так линия выходит ровной.
     Отставание считается по времени, а не по числу событий мыши: компьютер может присылать
@@ -1762,7 +1772,7 @@ class LazyBrush:
     def move(self, x, y, t=None):
         """Рука пришла в (x, y). Возвращает новые точки пера: [(x, y, скорость руки)]."""
         now = time.perf_counter() if t is None else t
-        dt = min(0.25, max(0.001, now - self.t))
+        dt = min(0.25, max(0.0002, now - self.t))
         self.t = now
         ox, oy = self.tx, self.ty
         x, y = float(x), float(y)
@@ -2185,23 +2195,25 @@ class EditorView(QGraphicsView):
 
     @staticmethod
     def _pen_time(event, _clk={}):
-        """Время события для плавности — свои часы, без скачков.
-        Метка Windows хороша, когда программа занята и события приходят пачкой. Но у части перьев и планшетов
-        она бывает нулевой, скачет или идёт в другом масштабе — тогда перо решает, что прошла вечность,
-        и линия рывком догоняет руку (плавности нет). Такой метке не верим — берём настоящие часы."""
+        """Время события для плавности.
+        Основа — настоящие часы. Метка Windows на событии грубая (шаг ~15,6 мс) — по ней одной
+        несколько точек приходят «мгновенно», потом скачок, время раздувается и плавность слабеет.
+        Но когда программа занята и точки приходят пачкой, настоящие часы врут в другую сторону —
+        тогда метка Windows подсказывает, что точки были раньше: время не позже «метка + 16 мс»."""
         wall = time.perf_counter()
         try:
             ts = int(event.timestamp()) / 1000.0
         except Exception:
             ts = 0.0
-        if not _clk:
-            _clk.update(t=wall, ts=ts, wall=wall)
-            return wall
-        d_wall = max(0.0, wall - _clk["wall"])
-        d_ts = ts - _clk["ts"]
-        d = d_ts if (ts > 0 and _clk["ts"] > 0 and 0.0 <= d_ts <= d_wall + 0.02) else d_wall
-        _clk.update(t=_clk["t"] + d, ts=ts, wall=wall)
-        return _clk["t"]
+        t = wall
+        if ts > 0:
+            off = wall - ts                               # задержка доставки + разница часов
+            if "off" not in _clk or off < _clk["off"] or off - _clk["off"] > 2.0:
+                _clk["off"] = off                         # самая быстрая доставка; другие часы — заново
+            t = min(wall, ts + _clk["off"] + 0.016)
+        t = max(t, _clk.get("t", 0.0) + 0.0002)
+        _clk["t"] = t
+        return t
 
     def _pen_dirty(self, pts, extra=None):
         """Перерисовать только кусок вокруг новых точек — не всю страницу со всеми штрихами."""
@@ -2222,7 +2234,7 @@ class EditorView(QGraphicsView):
             return
         p = self._pen_scene_pos(event)
         self._pen_w = self.pen_bar.width_px()
-        self._pen_lazy = LazyBrush(p.x(), p.y(), 1.0 - 0.9 * self.pen_bar.smooth(), t=self._pen_time(event))
+        self._pen_lazy = LazyBrush(p.x(), p.y(), pen_follow(self.pen_bar.smooth()), t=self._pen_time(event))
         self._pen_stroke = {"pts": [(p.x(), p.y(), self._pen_w)], "dense": None}
         self.pen_layer.strokes.append(self._pen_stroke)
         self._pen_dirty(self._pen_stroke["pts"])
