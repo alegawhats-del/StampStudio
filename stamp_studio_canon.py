@@ -612,7 +612,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.26.8"
+APP_VERSION = "6.26.9"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon, private — из main (tools/make_private.py)
 EDITION_NAMES = {"canon": "Canon", "private": "Private"}  # private — своя версия для одного менеджера (на основе main)
 APP_TITLE = "Stamp Studio" + (" " + EDITION_NAMES[EDITION] if EDITION in EDITION_NAMES else "")
@@ -7403,7 +7403,7 @@ class SettingsDialog(QDialog):
         # ---- Инструменты
         l = page("Инструменты", "Панель сбоку окна: валюты, регистр, падежи, сумма прописью, л.с.⇄кВт  (Ctrl+Shift+T).")
         combo(l, "Курс валют брать:", "rates_source",
-              [("nbrb", "Нацбанк РБ — официальный, на дату"), ("google", "Google — как в поиске")], "nbrb",
+              [("nbrb", "Нацбанк РБ — официальный, на дату"), ("google", "Биржевой — как в Google")], "nbrb",
               "Откуда программа берёт курс евро и российского рубля. Запрос уходит на сайт выбранного источника.")
         combo(l, "Знаков после запятой в курсе:", "rates_decimals", [(4, "4 — как в ТПО (3.3178)"), (2, "2 (3.32)")], 4,
               "До скольких знаков приводить взятый курс. Расчёт идёт по показанному числу.")
@@ -16779,7 +16779,7 @@ class ToolsPanel(QWidget):
         g.setHorizontalSpacing(6)
         g.setVerticalSpacing(3)
         self.cmb_src = QComboBox()
-        self.cmb_src.addItem("Google — как в поиске", "google")
+        self.cmb_src.addItem("Биржевой — как в Google", "google")
         self.cmb_src.addItem("Нацбанк РБ — официальный", "nbrb")
         self.cmb_src.setCurrentIndex(0 if settings_load().get("rates_source") == "google" else 1)
         self.cmb_src.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)

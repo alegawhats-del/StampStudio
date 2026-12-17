@@ -7,6 +7,7 @@
 """
 import datetime
 import json
+import time
 import re
 import urllib.request
 
@@ -114,10 +115,90 @@ def google_price(html, a, b):
     return v
 
 
+_GOOGLE_DOWN = [0.0]                                     # когда Google последний раз не пустил — 10 минут не стучимся
+
+
 def _google(a, b):
+    if time.time() - _GOOGLE_DOWN[0] < 600:
+        raise ValueError("Google не пускает программы (проверка «Verifying…»)")
     req = urllib.request.Request(GOOGLE.format(a=a, b=b), headers={"User-Agent": _UA, "Accept-Language": "en"})
-    with urllib.request.urlopen(req, timeout=15) as r:
-        return google_price(r.read().decode("utf-8", "replace"), a, b)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            html = r.read().decode("utf-8", "replace")
+    except Exception:
+        _GOOGLE_DOWN[0] = time.time()
+        raise
+    if "sgsync" in html or "<title>Verifying" in html:  # с декабря 2026 Google требует проверку JavaScript
+        _GOOGLE_DOWN[0] = time.time()
+        raise ValueError("Google не пускает программы (проверка «Verifying…»)")
+    return google_price(html, a, b)
+
+
+YAHOO = "https://query1.finance.yahoo.com/v8/finance/chart/{a}{b}=X?range=1d&interval=1d"
+ERAPI = "https://open.er-api.com/v6/latest/USD"
+
+
+def _yahoo_raw(a, b):
+    req = urllib.request.Request(YAHOO.format(a=a, b=b), headers={"User-Agent": _UA, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=12) as r:
+        meta = json.loads(r.read().decode("utf-8"))["chart"]["result"][0]["meta"]
+    v = float(meta.get("regularMarketPrice") or 0)
+    if v <= 0:
+        raise ValueError("нет курса %s/%s" % (a, b))
+    return v
+
+
+def _yahoo(a, b):
+    """Биржевой курс (тот же рынок, что у Google). Мелкий курс (1 ₽ в €) Yahoo даёт всего с 4 знаками —
+    тогда точнее через обратную пару; нет пары вовсе — через евро или доллар."""
+    direct = inv = None
+    try:
+        direct = _yahoo_raw(a, b)
+    except Exception:
+        pass
+    if direct is None or direct < 10:
+        try:
+            inv = 1.0 / _yahoo_raw(b, a)
+        except Exception:
+            pass
+    if inv is not None and (direct is None or direct < 10):
+        return inv
+    if direct is not None:
+        return direct
+    for via in ("EUR", "USD"):
+        if via in (a, b):
+            continue
+        try:
+            return _yahoo(a, via) * _yahoo(via, b)
+        except Exception:
+            pass
+    raise ValueError("нет курса %s/%s" % (a, b))
+
+
+_ERAPI = {}
+
+
+def _erapi(a, b):
+    """Запасной: exchangerate-api (обновляется раз в сутки)."""
+    if time.time() - _ERAPI.get("t", 0) > 1800:
+        req = urllib.request.Request(ERAPI, headers={"User-Agent": _UA})
+        with urllib.request.urlopen(req, timeout=12) as r:
+            _ERAPI.update(rates=json.loads(r.read().decode("utf-8"))["rates"], t=time.time())
+    rt = _ERAPI["rates"]
+    return float(rt[b]) / float(rt[a])
+
+
+def _market(a, b):
+    """(курс, откуда): Google → Yahoo Finance → exchangerate-api."""
+    errs = []
+    for name, fn in (("Google", _google), ("Yahoo Finance", _yahoo), ("exchangerate-api", _erapi)):
+        try:
+            v = fn(a, b)
+            if v > 0:
+                return v, name
+        except Exception as e:
+            errs.append(f"{name}: {e}")
+    raise ValueError("; ".join(errs))
 
 
 def fetch_rates(on_date=None, source="nbrb"):
@@ -126,11 +207,11 @@ def fetch_rates(on_date=None, source="nbrb"):
     Бросает RateError, если получить не удалось."""
     if source == "google":
         try:
-            eur_byn, rub_byn, rub_eur = _google("EUR", "BYN"), _google("RUB", "BYN"), _google("RUB", "EUR")
+            (eur_byn, s1), (rub_byn, s2), (rub_eur, s3) = _market("EUR", "BYN"), _market("RUB", "BYN"), _market("RUB", "EUR")
         except Exception as e:
-            raise RateError("Google: " + str(e))
+            raise RateError(str(e))
         return {"eur_byn": eur_byn, "rub_byn": rub_byn, "rub_eur": rub_eur,
-                "date": datetime.date.today().strftime("%d.%m.%Y"), "source": "Google"}
+                "date": datetime.date.today().strftime("%d.%m.%Y"), "source": " / ".join(dict.fromkeys((s1, s2, s3)))}
     try:
         eur_byn, d1 = _nbrb("EUR", on_date)
         rub_byn, d2 = _nbrb("RUB", on_date)
@@ -171,13 +252,10 @@ def fetch_pair(a, b, on_date=None, source="google"):
         return {"rate": 1.0, "date": today, "source": ""}
     if source == "google":
         try:
-            try:
-                rate = _google(a, b)
-            except Exception:
-                rate = _google(a, "USD") * _google("USD", b)
+            rate, src = _market(a, b)
         except Exception as e:
-            raise RateError("Google: " + str(e))
-        return {"rate": rate, "date": today, "source": "Google"}
+            raise RateError(str(e))
+        return {"rate": rate, "date": today, "source": src}
     try:
         d = ""
         if a == "BYN":
