@@ -315,7 +315,7 @@ RE_SIDE = re.compile(r"(Исполнитель|Заказчик|Продавец
 # образцы в шаблонах Private: имя заглавными, номер договора без букв («№ 000»)
 DUMMY_PATTERNS_PRIVATE = (
     ("ФИО", r"ИВАНОВ(?:А)? ИВАН(?:А)? ИВАНОВИЧ(?:А)?"),
-    ("Номер договора", r"(?<=№ )000(?![\d\u00a0 ]?\d)"),
+    ("Номер договора", r"(?<=№ )000(?![\d\u00a0 ]?\d)(?![\u00a0 ]?[-–—/][\u00a0 ]?\d)"),   # «№ 000–2026» — сам номер, не ссылка
 )
 DUMMY_PATTERNS = (
     ("ФИО", r"Иванов(?:а)? Иван(?:а)? Иванович(?:а)?"),
@@ -1615,3 +1615,95 @@ def parse_client_text(text):
         if m and re.search(r"ул\.|улица|пр-т|д\.\s?\d|дом |кв\.|г\. ?[А-ЯЁ]", m.group(1)):
             out["address"] = re.sub(r"\s+", " ", m.group(1)).strip(" ,.;")
     return out
+
+
+# ---------------------------------------------------------------- реквизиты логистической компании
+INCORP_BLOCK = (
+    "ООО «ИнкорпБел»",
+    "УНП: 193767133",
+    "Юридический адрес: 220121, Республика Беларусь, Фрунзенский район, г. Минск, ул. Бельского, 4",
+    "Тел.: +7 (988) 484-54-35",
+    "E-mail: info@incorpbel.by",
+    "Расчетный счет:",
+    "ЗАО «Альфа-Банк»",
+    "BIC: ALFABY2X",
+    "IBAN: BY71 ALFA 3012 9473 9012 5715 3274",
+)
+
+
+def fix_logistics_block(doc) -> int:
+    """Блок «ЛОГИСТИЧЕСКАЯ КОМПАНИЯ:» с реквизитами ИнкорпБел — строка в строку как INCORP_BLOCK:
+    по абзацу на строку, без пустых строк внутри; курсивом только e-mail, как в основе договора.
+    1 — поправлен, 0 — уже такой или блока нет."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    pars = list(doc.element.body.iter(qn("w:p")))
+    text = lambda p: "".join(t.text or "" for t in p.iter(qn("w:t")))
+    done = 0
+    for i, p in enumerate(pars):
+        if text(p).strip().upper() != "ЛОГИСТИЧЕСКАЯ КОМПАНИЯ:":
+            continue
+        block = []
+        for q in pars[i + 1:i + 18]:
+            block.append(q)
+            if text(q).strip().startswith("IBAN"):
+                break
+        else:
+            continue
+        joined = "\n".join(text(q) for q in block)
+        if "ИнкорпБел" not in joined:
+            continue
+        lines = [x.strip() for q in block for x in _par_lines(q) if x.strip()]
+        def _it(q):
+            return [r.find(qn("w:rPr")) is not None and r.find(qn("w:rPr")).find(qn("w:i")) is not None
+                    for r in q.iter(qn("w:r")) if (r.findtext(qn("w:t")) or "").strip()]
+        shape_ok = all(all(_it(q)) == text(q).strip().startswith("E-mail") and any(_it(q)) == all(_it(q))
+                       for q in block)                        # пустых строк нет (lines их отбросил — сверка ниже)
+        shape_ok = shape_ok and all(text(q).strip() for q in block)
+        if tuple(lines) == INCORP_BLOCK and shape_ok:
+            continue
+        first = block[0]
+        proto_r = next((r for q in block for r in q.iter(qn("w:r")) if (r.findtext(qn("w:t")) or "").strip()), None)
+        rpr = copy.deepcopy(proto_r.find(qn("w:rPr"))) if proto_r is not None and proto_r.find(qn("w:rPr")) is not None else None
+        if rpr is not None:
+            for tag in ("w:i", "w:iCs", "w:b", "w:bCs", "w:u"):
+                for e in rpr.findall(qn(tag)):
+                    rpr.remove(e)
+        ppr = first.find(qn("w:pPr"))
+        anchor = first
+        for k, line in enumerate(INCORP_BLOCK):
+            np_ = OxmlElement("w:p")
+            if ppr is not None:
+                np_.append(copy.deepcopy(ppr))
+            r = OxmlElement("w:r")
+            rp = copy.deepcopy(rpr) if rpr is not None else OxmlElement("w:rPr")
+            if line.startswith("E-mail"):
+                rp.insert(0, OxmlElement("w:i"))
+            if len(rp):
+                r.append(rp)
+            t = OxmlElement("w:t")
+            t.text = line
+            t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+            r.append(t)
+            np_.append(r)
+            anchor.addprevious(np_) if k == 0 else anchor.addnext(np_)
+            anchor = np_
+        for q in block:
+            q.getparent().remove(q)
+        done = 1
+    return done
+
+
+def _par_lines(p):
+    """Строки абзаца: перенос строки (w:br) делит его на строки."""
+    from docx.oxml.ns import qn
+    out, cur = [], ""
+    for el in p.iter():
+        if el.tag == qn("w:t"):
+            cur += el.text or ""
+        elif el.tag in (qn("w:br"), qn("w:cr")):
+            out.append(cur)
+            cur = ""
+    out.append(cur)
+    return out
+

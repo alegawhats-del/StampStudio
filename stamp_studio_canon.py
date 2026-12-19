@@ -612,7 +612,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.27.0"
+APP_VERSION = "6.27.1"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon, private — из main (tools/make_private.py)
 EDITION_NAMES = {"canon": "Canon", "private": "Private"}  # private — своя версия для одного менеджера (на основе main)
 APP_TITLE = "Stamp Studio" + (" " + EDITION_NAMES[EDITION] if EDITION in EDITION_NAMES else "")
@@ -1062,7 +1062,7 @@ def tpl_backup(path):
     return out
 
 
-TPL_FIXES = 4                                        # номер набора правок; новый набор — число больше
+TPL_FIXES = 6                                        # номер набора правок; новый набор — число больше
 _INCORP = "220121, Республика Беларусь, Фрунзенский район, г. Минск, ул. Бельского, 4, пом. 1Н"
 TPL_FIX_RULES = (
     (re.compile(r"(?:Республика Беларусь,\s*)?(?:г\.\s*)?Минск, ул\. Одоевского,? 115\s?А,? (?:помещение|пом\.) 256"), _INCORP),
@@ -1073,6 +1073,15 @@ TPL_FIX_RULES = (
     (re.compile(r"Minsk, ul\. Storozhevskaya 8(?!\d)(?!, Raum)"), "Minsk, ul. Storozhevskaya 8, Raum 105/3"),
 )
 
+# Договор (подбор, приобретение и пригон) — адреса строго как в основе договора: без «пом. 1Н» и «ком. 105/3»
+# (узнаётся по разделу «РЕКВИЗИТЫ ЛОГИСТИЧЕСКОЙ КОМПАНИИ»; правила выше к нему применяются раньше, эти — после)
+TPL_BASE_MARK = "РЕКВИЗИТЫ ЛОГИСТИЧЕСКОЙ КОМПАНИИ"
+TPL_BASE_RULES = (
+    (re.compile(r"(юридический адрес: 220121, )Республика Беларусь, (Фрунзенский район, г\. Минск, ул\. Бельского, 4), пом\. 1Н"), r"\1\2"),
+    (re.compile(r"(Юридический адрес: 220121, Республика Беларусь, Фрунзенский район, г\. Минск, ул\. Бельского, 4), пом\. 1Н"), r"\1"),
+    (re.compile(r"ул\. Сторожевская, д\. 8, ком\. 105/3"), "ул. Сторожевская, 8"),
+)
+
 
 def tpl_fix_file(path, backup=True) -> int:
     """Сменившиеся адреса компаний и оторвавшиеся хвосты фраз в одном шаблоне. 1 — файл поправлен, 0 — править было нечего."""
@@ -1081,14 +1090,18 @@ def tpl_fix_file(path, backup=True) -> int:
         wd = SW.WordDoc(path)
         k = wd.joined                            # оторвавшийся хвост фразы (п. 6.3) уже склеен при открытии
         k += SW.add_delivery_row(wd.doc)          # таблица доставки: строка «Адрес доставки» второй строкой
+        base = any(TPL_BASE_MARK in wd.text(i) for i in range(len(wd.pars)))
+        rules = TPL_FIX_RULES + (TPL_BASE_RULES if base else ())
         for i in range(len(wd.pars)):
             old = wd.text(i)
             new = old
-            for pat, to in TPL_FIX_RULES:
+            for pat, to in rules:
                 new = pat.sub(to, new)
             if new != old:
                 wd._set_text(i, new)
                 k += 1
+        if base:
+            k += SW.fix_logistics_block(wd.doc)   # реквизиты ИнкорпБел (стр. 9) — строка в строку как в основе
         if not k:
             return 0
         if backup:
@@ -1105,7 +1118,7 @@ def tpl_fix_file(path, backup=True) -> int:
         return 0
 
 
-TPL_SAME = 6                                         # номер сверки с готовыми шаблонами; новая вёрстка — число больше
+TPL_SAME = 7                                         # номер сверки с готовыми шаблонами; новая вёрстка — число больше
 
 
 def _tpl_plain(path) -> str:
