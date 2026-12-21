@@ -1204,6 +1204,7 @@ class WordDoc:
         self.finish(services, total_par, align, tradein)
         if not keep_highlight:
             self.strip_highlights()
+        fix_rpr_order(self.doc)          # Word не открывает файл, если свойства текста идут не по порядку
         self.doc.save(out_path)
         return n
 
@@ -1678,7 +1679,9 @@ def fix_logistics_block(doc) -> int:
             r = OxmlElement("w:r")
             rp = copy.deepcopy(rpr) if rpr is not None else OxmlElement("w:rPr")
             if line.startswith("E-mail"):
-                rp.insert(0, OxmlElement("w:i"))
+                rp.append(OxmlElement("w:i"))
+                rp.append(OxmlElement("w:iCs"))
+                _sort_rpr(rp)                 # курсив — на своё место по схеме, иначе Word считает файл повреждённым
             if len(rp):
                 r.append(rp)
             t = OxmlElement("w:t")
@@ -1706,4 +1709,42 @@ def _par_lines(p):
             cur = ""
     out.append(cur)
     return out
+
+
+# порядок свойств текста (w:rPr) по схеме Word: нарушен — Word пишет «не удаётся открыть … из-за проблем с его содержимым»
+_RPR_ORDER = ("rStyle", "rFonts", "b", "bCs", "i", "iCs", "caps", "smallCaps", "strike", "dstrike", "outline", "shadow",
+              "emboss", "imprint", "noProof", "snapToGrid", "vanish", "webHidden", "color", "spacing", "w", "kern",
+              "position", "sz", "szCs", "highlight", "u", "effect", "bdr", "shd", "fitText", "vertAlign", "rtl", "cs",
+              "em", "lang", "eastAsianLayout", "specVanish", "oMath")
+_W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def _sort_rpr(rpr) -> bool:
+    kids = list(rpr)
+    key = lambda c: (_RPR_ORDER.index(c.tag[len(_W):]) if isinstance(c.tag, str) and c.tag.startswith(_W)
+                     and c.tag[len(_W):] in _RPR_ORDER else len(_RPR_ORDER))
+    seen, dup = set(), []
+    for c in kids:                       # повтор одного свойства (два w:i) — тоже ошибка для Word
+        if isinstance(c.tag, str) and c.tag in seen and c.tag[len(_W):] in _RPR_ORDER:
+            dup.append(c)
+        seen.add(c.tag)
+    for c in dup:
+        rpr.remove(c)
+    kids = list(rpr)
+    want = sorted(kids, key=key)         # sorted устойчива: неизвестное остаётся в конце в прежнем порядке
+    if want == kids and not dup:
+        return False
+    for c in kids:
+        rpr.remove(c)
+    for c in want:
+        rpr.append(c)
+    return True
+
+
+def fix_rpr_order(doc) -> int:
+    """Чинит порядок свойств текста во всём документе. Число поправленных мест."""
+    n = 0
+    for rpr in doc.element.body.iter(_W + "rPr"):
+        n += _sort_rpr(rpr)
+    return n
 
