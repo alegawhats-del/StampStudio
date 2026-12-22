@@ -1082,6 +1082,19 @@ def office_to_pdf(path):
                 return data, "word"
         except Exception as e:
             err = str(e)
+        fixed = _repaired_copy(path)                 # Word не открыл — может, файл повреждён: чиним временную копию
+        if fixed:
+            try:
+                data = _word_com_pdf(fixed)
+                if data and data[:4] == b"%PDF":
+                    return data, "word"
+            except Exception as e:
+                err = str(e)
+            finally:
+                try:
+                    os.remove(fixed)
+                except OSError:
+                    pass
     if not path.lower().endswith(".docx"):
         raise RuntimeError("Этот формат открывается только через Microsoft Word, а Word на компьютере "
                            "не найден или не ответил. Сохраните документ как .docx или PDF."
@@ -1097,6 +1110,26 @@ def office_to_pdf(path):
     finally:
         src.close()
     return data, "simple"
+
+
+def _repaired_copy(path):
+    """Временная починенная копия .docx (порядок свойств текста, пустые ячейки) — или None, если чинить нечего.
+    Сам файл пользователя не меняется."""
+    if not path.lower().endswith(".docx"):
+        return None
+    try:
+        import tempfile
+        import docx
+        import stamp_word
+        d = docx.Document(path)
+        if not stamp_word.repair(d):
+            return None
+        fd, tmp = tempfile.mkstemp(prefix="stampstudio_fix_", suffix=".docx")
+        os.close(fd)
+        d.save(tmp)
+        return tmp
+    except Exception:
+        return None
 
 
 def sys_prompt():

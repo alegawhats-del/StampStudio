@@ -1204,7 +1204,7 @@ class WordDoc:
         self.finish(services, total_par, align, tradein)
         if not keep_highlight:
             self.strip_highlights()
-        fix_rpr_order(self.doc)          # Word не открывает файл, если свойства текста идут не по порядку
+        repair(self.doc)                 # Word не открывает файл с нарушенным порядком свойств или пустой ячейкой
         self.doc.save(out_path)
         return n
 
@@ -1632,6 +1632,44 @@ INCORP_BLOCK = (
 )
 
 
+def _logistics_table(doc):
+    """Таблица с «ЛОГИСТИЧЕСКАЯ КОМПАНИЯ:» и реквизитами ИнкорпБел (в основе договора — 4 строки) или None."""
+    from docx.oxml.ns import qn
+    for tbl in doc.element.body.iter(qn("w:tbl")):
+        tx = "".join(t.text or "" for t in tbl.iter(qn("w:t")))
+        if "ЛОГИСТИЧЕСКАЯ КОМПАНИЯ:" in tx.upper() and "ИнкорпБел" in tx and "IBAN" in tx:
+            return tbl
+    return None
+
+
+def _table_shape(tbl):
+    """Строки → ячейки → (текст абзаца, курсив) — для сравнения таблиц."""
+    from docx.oxml.ns import qn
+    out = []
+    for tr in tbl.findall(qn("w:tr")):
+        row = []
+        for tc in tr.findall(qn("w:tc")):
+            cell = []
+            for p in tc.findall(qn("w:p")):
+                runs = [r for r in p.iter(qn("w:r")) if (r.findtext(qn("w:t")) or "").strip()]
+                it = tuple(r.find(qn("w:rPr")) is not None and r.find(qn("w:rPr")).find(qn("w:i")) is not None for r in runs)
+                cell.append(("".join(t.text or "" for t in p.iter(qn("w:t"))).strip(), it))
+            row.append(cell)
+        out.append(row)
+    return out
+
+
+def fix_logistics_table(doc, ref_doc) -> int:
+    """Таблица реквизитов ИнкорпБел — ровно как в основе договора (ref_doc). 1 — заменена, 0 — уже такая или нет."""
+    import copy
+    mine, ref = _logistics_table(doc), _logistics_table(ref_doc)
+    if mine is None or ref is None or _table_shape(mine) == _table_shape(ref):
+        return 0
+    mine.addprevious(copy.deepcopy(ref))
+    mine.getparent().remove(mine)
+    return 1
+
+
 def fix_logistics_block(doc) -> int:
     """Блок «ЛОГИСТИЧЕСКАЯ КОМПАНИЯ:» с реквизитами ИнкорпБел — строка в строку как INCORP_BLOCK:
     по абзацу на строку, без пустых строк внутри; курсивом только e-mail, как в основе договора.
@@ -1644,12 +1682,16 @@ def fix_logistics_block(doc) -> int:
     for i, p in enumerate(pars):
         if text(p).strip().upper() != "ЛОГИСТИЧЕСКАЯ КОМПАНИЯ:":
             continue
-        block = []
-        for q in pars[i + 1:i + 18]:
+        block = []                       # только соседние абзацы той же ячейки/того же места — в чужую ячейку не лезем
+        q = p.getnext()
+        while q is not None and len(block) < 17:
+            if q.tag != qn("w:p"):
+                break
             block.append(q)
             if text(q).strip().startswith("IBAN"):
                 break
-        else:
+            q = q.getnext()
+        if not block or not text(block[-1]).strip().startswith("IBAN"):
             continue
         joined = "\n".join(text(q) for q in block)
         if "ИнкорпБел" not in joined:
@@ -1747,4 +1789,23 @@ def fix_rpr_order(doc) -> int:
     for rpr in doc.element.body.iter(_W + "rPr"):
         n += _sort_rpr(rpr)
     return n
+
+
+def fix_empty_cells(doc) -> int:
+    """Ячейка таблицы без единого абзаца — для Word файл повреждён. Ставим пустой абзац. Число поправленных ячеек."""
+    from docx.oxml import OxmlElement
+    n = 0
+    for tc in doc.element.body.iter(_W + "tc"):
+        if not any(ch.tag in (_W + "p", _W + "tbl", _W + "sdt", _W + "customXml") for ch in tc):
+            tc.append(OxmlElement("w:p"))
+            n += 1
+        elif tc[len(tc) - 1].tag == _W + "tbl":          # ячейка не может кончаться таблицей
+            tc.append(OxmlElement("w:p"))
+            n += 1
+    return n
+
+
+def repair(doc) -> int:
+    """Всё, из-за чего Word пишет «не удаётся открыть … из-за проблем с его содержимым». Число поправок."""
+    return fix_rpr_order(doc) + fix_empty_cells(doc)
 

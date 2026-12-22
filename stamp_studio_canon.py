@@ -612,7 +612,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.27.2"
+APP_VERSION = "6.27.3"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon, private — из main (tools/make_private.py)
 EDITION_NAMES = {"canon": "Canon", "private": "Private"}  # private — своя версия для одного менеджера (на основе main)
 APP_TITLE = "Stamp Studio" + (" " + EDITION_NAMES[EDITION] if EDITION in EDITION_NAMES else "")
@@ -1062,7 +1062,7 @@ def tpl_backup(path):
     return out
 
 
-TPL_FIXES = 7                                        # номер набора правок; новый набор — число больше
+TPL_FIXES = 9                                        # номер набора правок; новый набор — число больше
 _INCORP = "220121, Республика Беларусь, Фрунзенский район, г. Минск, ул. Бельского, 4, пом. 1Н"
 TPL_FIX_RULES = (
     (re.compile(r"(?:Республика Беларусь,\s*)?(?:г\.\s*)?Минск, ул\. Одоевского,? 115\s?А,? (?:помещение|пом\.) 256"), _INCORP),
@@ -1083,6 +1083,19 @@ TPL_BASE_RULES = (
 )
 
 
+def tpl_base_doc():
+    """Основа договора (подбор, приобретение и пригон) из комплекта — образец для копий пользователя."""
+    try:
+        import base64
+        import io
+        import docx
+        import stamp_tpl_kit
+        data = dict((n, d) for n, d in stamp_tpl_kit.TEMPLATES).get("Договор (подбор, приобретение и пригон)")
+        return docx.Document(io.BytesIO(base64.b64decode(data))) if data else None
+    except Exception:
+        return None
+
+
 def tpl_fix_file(path, backup=True) -> int:
     """Сменившиеся адреса компаний и оторвавшиеся хвосты фраз в одном шаблоне. 1 — файл поправлен, 0 — править было нечего."""
     tmp = path + ".new"
@@ -1101,8 +1114,12 @@ def tpl_fix_file(path, backup=True) -> int:
                 wd._set_text(i, new)
                 k += 1
         if base:
-            k += SW.fix_logistics_block(wd.doc)   # реквизиты ИнкорпБел (стр. 9) — строка в строку как в основе
-        k += 1 if SW.fix_rpr_order(wd.doc) else 0  # 6.27.1 мог испортить порядок свойств — Word не открывал файл
+            ref = tpl_base_doc()
+            if ref is not None and SW._logistics_table(ref) is not None and SW._logistics_table(wd.doc) is not None:
+                k += SW.fix_logistics_table(wd.doc, ref)   # реквизиты ИнкорпБел (стр. 9) — таблица целиком из основы
+            else:
+                k += SW.fix_logistics_block(wd.doc)        # блок не в таблице — строка в строку, только в своей ячейке
+        k += 1 if SW.repair(wd.doc) else 0     # 6.27.1 мог испортить порядок свойств и оставить пустую ячейку
         if not k:
             return 0
         if backup:
@@ -10856,7 +10873,7 @@ class WordFillPage(QDialog):
             tpl_backup(path)
             fresh = SW.WordDoc(path)
             fresh.apply(None, None, edits)               # без finish и без снятия выделений: поля шаблона остаются полями
-            SW.fix_rpr_order(fresh.doc)
+            SW.repair(fresh.doc)
             fresh.doc.save(tmp)
             SW.WordDoc(tmp)                              # файл читается — только тогда он встаёт на место шаблона
             os.replace(tmp, path)
