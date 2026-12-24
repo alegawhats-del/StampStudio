@@ -55,6 +55,7 @@ from decimal import Decimal
 from PySide6.QtWidgets import QGraphicsItem
 import stamp_ai as AI
 import stamp_word as SW
+import stamp_sellers as SELL
 import stamp_cloud as CLOUD
 import stamp_act as ACT
 import stamp_act_pl as ACTPL
@@ -612,7 +613,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.27.3"
+APP_VERSION = "6.27.4"
 EDITION = "main"                 # main — основная, canon — для сканеров Canon, private — из main (tools/make_private.py)
 EDITION_NAMES = {"canon": "Canon", "private": "Private"}  # private — своя версия для одного менеджера (на основе main)
 APP_TITLE = "Stamp Studio" + (" " + EDITION_NAMES[EDITION] if EDITION in EDITION_NAMES else "")
@@ -651,7 +652,7 @@ def settings_load() -> dict:
 
 
 SETTINGS_CHANGED = []            # кому сообщить, что изменились настройки, которые уходят в облако
-_SYNCED_KEYS = ("tpl_fixed", "word_marks", "pen_presets", "name_templates", "doc_counters", "sheet_templates", "act_masters", "act_dict")
+_SYNCED_KEYS = ("tpl_fixed", "word_marks", "pen_presets", "name_templates", "doc_counters", "sheet_templates", "act_masters", "act_dict", "sellers")
 _synced_seen = [None]
 
 
@@ -7210,7 +7211,9 @@ def cloud_snapshot():
             mt = os.path.getmtime(SETTINGS_JSON)
         except OSError:
             mt = 0
-        for name in ("word_marks", "pen_presets", "name_templates", "sheet_templates", "crop_templates", "act_masters", "act_dict"):
+        for name in ("word_marks", "pen_presets", "name_templates", "sheet_templates", "crop_templates", "act_masters", "act_dict", "sellers"):
+            if name == "sellers" and st.get("cloud_private_local"):
+                continue                                  # паспортные данные в облако не отправляем — и продавцов тоже
             if st.get(name):
                 local["settings"][name] = {"value": st[name], "mtime": mt}
         try:
@@ -10810,7 +10813,12 @@ class WordFillPage(QDialog):
         m = QMenu(self)
         m.addAction(draw_icon("word", col), "Открыть", lambda: self.win.word_fill(path))
         m.addAction(draw_icon("pen", col), "Изменить шаблон…", lambda: self.tpl_edit(path))
-        if self.tpl_fixed_fields_safe(path):
+        fixed_ = self.tpl_fixed_fields_safe(path) or []
+        if any(SELL.role(lb) in ("name", "last") for lb, _s in fixed_):
+            m.addAction(draw_icon("datalist", col), "Продавцы…", self.sellers_dialog)
+            if settings_load().get("sellers"):           # продавец живёт в списке, а не в реквизитах шаблона
+                fixed_ = [f for f in fixed_ if not SELL.role(f[0])]
+        if fixed_:
             m.addAction(draw_icon("datalist", col), "Постоянные реквизиты шаблона…", lambda: self.tpl_fixed_dialog(path))
         m.addAction(draw_icon("pen", col), "Переименовать…", lambda: self.tpl_rename_dialog(path))
         m.addAction(draw_icon("refresh", col), "Заменить файлом…", lambda: self.tpl_replace_dialog(path))
@@ -10943,6 +10951,8 @@ class WordFillPage(QDialog):
         except Exception as e:
             QMessageBox.warning(self, "Шаблон", f"Не удалось прочитать шаблон:\n{e}")
             return
+        if settings_load().get("sellers") and any(SELL.role(lb) in ("name", "last") for lb, _s in fields):
+            fields = [f for f in fields if not SELL.role(f[0])]     # продавец меняется в списке продавцов
         name = os.path.splitext(os.path.basename(path))[0]
         if not fields:
             QMessageBox.information(self, "Постоянные реквизиты",
@@ -11500,7 +11510,7 @@ class WordFillPage(QDialog):
         rows += self._highlight_rows(taken)
         if self.wd.highlights:                           # в шаблоне поля помечены жёлтым — догадки о подписях не нужны
             rows = [r for r in rows if r["kind"] not in ("tail", "cell") and not (SW.PRIVATE and r["kind"] == "blank" and not r["key"])]
-        rows.sort(key=lambda r: (bool(r["current"]), r["cursors"][0].selectionStart()))
+        rows.sort(key=lambda r: (not r.get("seller"), bool(r["current"]) and not r.get("seller"), r["cursors"][0].selectionStart()))
         # номер этого документа: первое по тексту поле-номер (заголовок «ДОГОВОР № …», «Счёт № …»)
         nums = [r for r in rows if r["key"] == "doc_no" or (r["kind"] == "dummy" and r["dummy"] == "Номер договора"
                                                             and not (SW.PRIVATE and r["key"] == "contract_no" and self.wd.highlights))]
@@ -11645,6 +11655,7 @@ class WordFillPage(QDialog):
                 row["label"] = row["label"].split(": «")[0] + " · постоянное"
                 row["current"] = memo.get(text, "")
             rows.append(row)
+        self._sellers_bind(rows, german)
         for r in rows:                                   # «сумма прописью» считается из суммы цифрами
             if r["hl"] != "num":
                 continue
@@ -11655,6 +11666,75 @@ class WordFillPage(QDialog):
                     w_["hl"], w_["words_of"] = "words", r
                     w_["label"] = "Сумма прописью (считается сама)"
         return rows
+
+    # ---- продавец в ДКП: список из настроек, первый подставляется сам
+    def _sellers_bind(self, rows, german):
+        """Найти поля продавца; если список продавцов заведён — подставить первого целиком."""
+        mine = [(r, SELL.role(r["label"])) for r in rows if german and r.get("fixed")]
+        if not any(k in ("name", "last") for _r, k in mine):
+            return
+        items = SELL.clean(settings_load().get("sellers"))
+        for r, k in mine:
+            if k:
+                r["seller"] = k
+                r["title"] = SELL.TITLES[k]
+                if items:                                # прошлого продавца с новым не смешиваем: чего нет — пусто
+                    r["current"] = SELL.value(items[0], k)
+        head = next(r for r, k in mine if k in ("name", "first", "last"))
+        head["seller_head"] = True
+        head["hint"] = "выберите продавца из списка ▾ или впишите своего"
+
+    def _seller_set(self, seller):
+        for r in self.rows:
+            if r.get("seller") and r["edit"] is not None:
+                val = SELL.value(seller, r["seller"])
+                r["current"] = val
+                r["edit"].setText(val)
+                r["edit"].setCursorPosition(0)
+                self._typed(r, val, spread=False)
+
+    def _seller_now(self):
+        """Продавец, который сейчас вписан в поля."""
+        got = {r["seller"]: r["edit"].text().strip() for r in self.rows if r.get("seller") and r["edit"] is not None}
+        got["name"] = got.get("name") or " ".join(x for x in (got.pop("first", ""), got.pop("last", "")) if x)
+        return got
+
+    def _seller_choices(self, edit):
+        items, now = SELL.clean(settings_load().get("sellers")), self._seller_now()
+        m = QMenu(edit)
+        for s_ in items:
+            a = m.addAction(s_["name"], lambda x=s_: self._seller_set(x))
+            a.setCheckable(True)
+            a.setChecked(s_["name"].lower() == now["name"].lower())
+        if items:
+            m.addSeparator()
+        if now["name"] and not any(s_["name"].lower() == now["name"].lower() for s_ in items):
+            m.addAction(f"Добавить «{now['name']}» в список", lambda: self._sellers_store(items + [now]))
+        m.addAction("Изменить список…" if items else "Добавить продавцов…", self.sellers_dialog)
+        m.setMinimumWidth(edit.width())
+        self._menu_show(m, edit.mapToGlobal(QPoint(0, edit.height() + 2)))
+
+    def _sellers_store(self, items):
+        st = settings_load()
+        st["sellers"] = SELL.clean(items)
+        settings_save(st)
+        self.win.show_toast("✔  Список продавцов сохранён", 3000)
+
+    def sellers_dialog(self):
+        before = SELL.clean(settings_load().get("sellers"))
+        dlg = SELL.SellersDialog(before, self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        items = dlg.values()
+        self._sellers_store(items)
+        if getattr(self, "wd", None) is None or self._tpl_mode or not any(r.get("seller") for r in self.rows):
+            return
+        now = self._seller_now()["name"].lower()         # открытый ДКП: тот же продавец — с новыми данными
+        pick = next((x for x in items if x["name"].lower() == now), None)
+        if pick is None and items and (not before or not now):
+            pick = items[0]
+        if pick:
+            self._seller_set(pick)
 
     DE_WORDS = {"автомат": "Automatik", "автоматическая": "Automatik", "акпп": "Automatik", "механика": "Schaltgetriebe",
                 "механическая": "Schaltgetriebe", "мкпп": "Schaltgetriebe", "робот": "Doppelkupplungsgetriebe",
@@ -11911,11 +11991,21 @@ class WordFillPage(QDialog):
         v.setSpacing(2)
         tips = {"date": "ДД.ММ.ГГГГ", "sum": "число — пропись подставится; или словом: Бесплатно",
                 "hl": "впишите своё — образец в документе заменится"}
-        sep_done = False
+        sep_done = seller_open = False
         extras_done = False
         self._extras, self._extras_tot, self._extras_lay = [], None, None
         for row in self.rows:
-            if row["current"] and not sep_done:
+            if row.get("seller_head"):
+                cap = QLabel("ПРОДАВЕЦ")
+                cap.setObjectName("paneltitle")
+                v.addWidget(cap)
+            if seller_open and not row.get("seller"):
+                v.addSpacing(8)
+                cap = QLabel("ДОГОВОР")
+                cap.setObjectName("paneltitle")
+                v.addWidget(cap)
+            seller_open = bool(row.get("seller"))
+            if row["current"] and not sep_done and not row.get("seller"):
                 sep = QLabel("УЖЕ ЗАПОЛНЕНО В ШАБЛОНЕ")
                 sep.setObjectName("paneltitle")
                 v.addSpacing(6)
@@ -12013,7 +12103,7 @@ class WordFillPage(QDialog):
                     self._extra_add(name, amount, focus=False)
             top = QHBoxLayout()
             top.setSpacing(4)
-            lab = ElideLabel(row["label"])
+            lab = ElideLabel(row.get("title") or row["label"])
             lab.setObjectName("hint")
             lab.setCursor(Qt.PointingHandCursor)
             lab.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
@@ -12103,6 +12193,10 @@ class WordFillPage(QDialog):
                 act.triggered.connect(lambda _=False, r=row, e=ed, k=kind_: self._choices(r, e, k))
                 ed.setPlaceholderText("выберите из списка ▾ или впишите своё")
                 row["choices"] = kind_
+            if row.get("seller_head"):
+                act = ed.addAction(draw_icon("chev_down", self.win._icon_color()), QLineEdit.TrailingPosition)
+                act.setToolTip("Выбрать продавца из списка")
+                act.triggered.connect(lambda _=False, e=ed: self._seller_choices(e))
             row["edit"] = ed
             v.addWidget(ed)
             v.addSpacing(5)
@@ -12815,7 +12909,7 @@ class WordFillPage(QDialog):
         row = self._new_row(f"{title}: «{text[:40]}»" + (f" ×{len(spans)}" if len(spans) > 1 else ""),
                             key or "", "mark", spans, mark=m)
         self.rows.append(row)
-        self.rows.sort(key=lambda r: (bool(r["current"]), r["cursors"][0].selectionStart()))
+        self.rows.sort(key=lambda r: (not r.get("seller"), bool(r["current"]) and not r.get("seller"), r["cursors"][0].selectionStart()))
         vals = {id(r): (r["edit"].text() if r["edit"] is not None else "") for r in self.rows}
         self._build_panel()
         for r in self.rows:
@@ -12949,7 +13043,8 @@ class WordFillPage(QDialog):
             QMessageBox.critical(self, "Редактор Word", f"Не удалось сохранить:\n{e}")
             return
         fixed = {r["sample"]: r["edit"].text().strip() for r in self.rows
-                 if r.get("fixed") and r["edit"] is not None and r["edit"].text().strip()}
+                 if r.get("fixed") and r["edit"] is not None and r["edit"].text().strip()
+                 and not (r.get("seller") and settings_load().get("sellers"))}   # продавцы — из своего списка
         if fixed:                                        # постоянные реквизиты шаблона — запомнить на будущее
             st = settings_load()
             st.setdefault("tpl_fixed", {}).setdefault(self._tpl_id(), {}).update(fixed)
