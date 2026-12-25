@@ -613,7 +613,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.28.0"
+APP_VERSION = "6.28.1"
 EDITION = "canon"                 # main — основная, canon — для сканеров Canon, private — из main (tools/make_private.py)
 EDITION_NAMES = {"canon": "Canon", "private": "Private"}  # private — своя версия для одного менеджера (на основе main)
 APP_TITLE = "Stamp Studio" + (" " + EDITION_NAMES[EDITION] if EDITION in EDITION_NAMES else "")

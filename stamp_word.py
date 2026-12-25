@@ -935,13 +935,14 @@ class WordDoc:
         if self.pars[after].getparent() is not self.pars[head].getparent():
             return None
         gap = any(not self.text(i - 1).strip() for i, _k in nums[1:])
-        return {"after": after, "like": nums[-1][0], "no": f"{sec}.{max(k for _i, k in nums) + 1}", "gap": gap}
+        return {"after": after, "like": nums[-1][0], "no": f"{sec}.{max(k for _i, k in nums) + 1}", "gap": gap,
+                "tail": gap and after + 1 == end}         # перед следующей главой нет пустой строки — добавить
 
     @staticmethod
     def util_lines(spot):
         """Абзацы пункта с номером; пустые — если в договоре пункты разделены пустой строкой."""
         a, b = f"{spot['no']}. {UTIL_TEXT[0]}", UTIL_TEXT[1]
-        return ["", a, "", b] if spot["gap"] else [a, b]
+        return (["", a, "", b] if spot["gap"] else [a, b]) + ([""] if spot.get("tail") else [])
 
     def _add_util(self, spot):
         src = self.pars[spot["like"]]
