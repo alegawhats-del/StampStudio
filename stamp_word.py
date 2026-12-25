@@ -910,6 +910,63 @@ class WordDoc:
             gap = gap[:max(6, len(gap) - 2 * grow)]
         return mn.group(1) + gap + mn.group(3).replace(" ", " ")
 
+    # ---- необязательный пункт: доначисление коммерческого утильсбора
+    def util_spot(self):
+        """Куда встаёт пункт об утильсборе: {"after": абзац, "like": абзац-образец, "no": "6.8", "gap": пустые строки}.
+        Это конец раздела «ОТВЕТСТВЕННОСТЬ СТОРОН», номер — следующий свободный. None — места нет: не договор
+        с Исполнителем (договор логистической компании) или пункт в тексте уже есть."""
+        if any(UTIL_MARK in self.text(i) for i in range(len(self.pars))):
+            return None
+        head = next((i for i in range(len(self.pars))
+                     if re.match(r"\s*\d{1,2}\.\s*ОТВЕТСТВЕННОСТЬ СТОРОН", self.text(i))), None)
+        if head is None:
+            return None
+        sec = int(re.match(r"\s*(\d+)", self.text(head)).group(1))
+        end = next((i for i in range(head + 1, len(self.pars))
+                    if re.match(r"\s*%d\.\s*[А-ЯЁ]{4}" % (sec + 1), self.text(i))), None)
+        if end is None:
+            return None
+        nums = [(i, int(m.group(1))) for i in range(head + 1, end)
+                for m in [re.match(r"\s*%d\.(\d+)\.?\s" % sec, self.text(i))] if m]
+        body = " ".join(self.text(i) for i in range(head + 1, end))
+        if not nums or "Исполнитель" not in body or "Логистическая компания" in body:
+            return None
+        after = max(i for i in range(head + 1, end) if self.text(i).strip())
+        if self.pars[after].getparent() is not self.pars[head].getparent():
+            return None
+        gap = any(not self.text(i - 1).strip() for i, _k in nums[1:])
+        return {"after": after, "like": nums[-1][0], "no": f"{sec}.{max(k for _i, k in nums) + 1}", "gap": gap}
+
+    @staticmethod
+    def util_lines(spot):
+        """Абзацы пункта с номером; пустые — если в договоре пункты разделены пустой строкой."""
+        a, b = f"{spot['no']}. {UTIL_TEXT[0]}", UTIL_TEXT[1]
+        return ["", a, "", b] if spot["gap"] else [a, b]
+
+    def _add_util(self, spot):
+        src = self.pars[spot["like"]]
+        ppr = src.find(PPR)
+        run = next((r for r in src.iter(R) if "".join(t.text or "" for t in r.iter(T)).strip()), None)
+        rpr = run.find(RPR) if run is not None else None
+        at = self.pars[spot["after"]]
+        for line in self.util_lines(spot):
+            p = src.makeelement(P, {})
+            if ppr is not None:
+                p.append(copy.deepcopy(ppr))
+            if line:
+                r = p.makeelement(R, {})
+                if rpr is not None:
+                    r.append(copy.deepcopy(rpr))
+                    for tag in ("highlight", "shd", "b", "bCs"):
+                        for e in r[0].findall(f"{{{W}}}{tag}"):
+                            r[0].remove(e)
+                t = r.makeelement(T, {f"{{{XML}}}space": "preserve"})
+                t.text = line
+                r.append(t)
+                p.append(r)
+            at.addnext(p)
+            at = p
+
     # ---- доводка готового документа: то, что нельзя сделать заменой текста
     def finish(self, services=None, total_par=None, align=True, tradein=None):
         if tradein and total_par is not None:              # до доп. услуг: те вставляются выше итога и его не сдвигают
@@ -1199,8 +1256,11 @@ class WordDoc:
         return done
 
     def save(self, out_path, values=None, replaces=None, edits=None, keep_highlight=False, services=None, total_par=None,
-             align=True, tradein=None):
+             align=True, tradein=None, util=False):
+        spot = self.util_spot() if util else None      # место ищется до правок: дальше абзацы те же самые
         n = self.apply(values, replaces, edits)
+        if spot:
+            self._add_util(spot)
         self.finish(services, total_par, align, tradein)
         if not keep_highlight:
             self.strip_highlights()
@@ -1668,6 +1728,17 @@ def fix_logistics_table(doc, ref_doc) -> int:
     mine.addprevious(copy.deepcopy(ref))
     mine.getparent().remove(mine)
     return 1
+
+
+UTIL_MARK = "доначислен коммерческий утилизационный сбор"
+UTIL_TEXT = (
+    "В случае если в течение 1 (одного) года с момента постановки транспортного средства на государственный учёт в "
+    "органах ГИБДД Заказчику будет доначислен коммерческий утилизационный сбор, Исполнитель несёт полную имущественную "
+    "ответственность и обязуется возместить Заказчику сумму доначисленного утилизационного сбора, а также связанные с "
+    "этим расходы в течение 10 (десяти) банковских дней с момента предъявления соответствующего требования и "
+    "документов, подтверждающих доначисление.",
+    "Настоящее условие действует и применяется при условии, что Заказчик не осуществлял перепродажу, переоформление или "
+    "иное отчуждение транспортного средства в течение указанного 1 (одного) года с даты постановки на учёт.")
 
 
 def fix_logistics_block(doc) -> int:

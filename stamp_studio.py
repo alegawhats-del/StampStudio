@@ -613,7 +613,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.27.4"
+APP_VERSION = "6.28.0"
 EDITION = "main"                 # main — основная, canon — для сканеров Canon, private — из main (tools/make_private.py)
 EDITION_NAMES = {"canon": "Canon", "private": "Private"}  # private — своя версия для одного менеджера (на основе main)
 APP_TITLE = "Stamp Studio" + (" " + EDITION_NAMES[EDITION] if EDITION in EDITION_NAMES else "")
@@ -10570,12 +10570,13 @@ class WordFillPage(QDialog):
         """Отпечаток заполнения — чтобы понять, менялось ли что-то после сохранения в черновик."""
         return json.dumps([sorted((str(k), v) for k, v in self.view.changed_paragraphs().items()),
                            getattr(self, "_extras_data", []), list(getattr(self, "_inst_data", ())),
-                           getattr(self, "_tradein_data", {}), getattr(self, "_photos", {})],
+                           getattr(self, "_tradein_data", {}), getattr(self, "_photos", {}), self._util_on],
                           ensure_ascii=False, sort_keys=True, default=str)
 
     def _unsaved(self):
         """Есть несохранённое: правки в документе, которых нет ни в файле, ни в черновике."""
-        if self.wd is None or not (self.view.changed_paragraphs() or getattr(self, "_photos", {})):
+        if self.wd is None or not (self.view.changed_paragraphs() or getattr(self, "_photos", {})
+                                   or getattr(self, "_util_on", False)):
             return False
         return not (getattr(self, "_draft_id", "") and getattr(self, "_draft_sig", None) == self._draft_state())
 
@@ -10595,7 +10596,7 @@ class WordFillPage(QDialog):
                 "fields": fields, "extras": [list(x) for x in getattr(self, "_extras_data", [])],
                 "inst": list(getattr(self, "_inst_data", ("", "", False))),
                 "tradein": getattr(self, "_tradein_data", None) or {},
-                "photos": dict(getattr(self, "_photos", {})),
+                "photos": dict(getattr(self, "_photos", {})), "util": self._util_on,
                 "pars": {str(k): v for k, v in self.view.changed_paragraphs().items()}}
         try:
             self._draft_id = draft_save(getattr(self, "_draft_id", ""), data)
@@ -10722,6 +10723,8 @@ class WordFillPage(QDialog):
             for k, e in self.ed_trade.items():
                 e.setText(str(td["values"].get(k, "")))
             self.b_trade.setChecked(bool(td.get("on")))
+        if self._util_spot:
+            self.chk_util.setChecked(bool(d.get("util")))
         for k, p_ in (d.get("photos") or {}).items():    # фото для таблицы документа
             try:
                 key = tuple(int(x) for x in k.split(","))
@@ -11367,6 +11370,8 @@ class WordFillPage(QDialog):
         self._draft_sig = None
         self._inst_data = ("", "", False)
         self._tradein_data = {"on": False, "values": {}}
+        self._util_on = False                        # пункт об утильсборе — по умолчанию выключен
+        self._util_spot = self.wd.util_spot() if not self._tpl_mode else None
         self._photos, self._photo_sel, self._photo_cells = {}, None, {}
         pt = SW.photo_tables(self.wd.doc) if SW.PRIVATE else []      # фото в документ — только в Private
         self._photo_tbl = pt[0][0] if pt else None
@@ -11994,6 +11999,15 @@ class WordFillPage(QDialog):
         sep_done = seller_open = False
         extras_done = False
         self._extras, self._extras_tot, self._extras_lay = [], None, None
+        if self._util_spot:
+            self.chk_util = QCheckBox(f"Пункт {self._util_spot['no']} — доначисление утильсбора")
+            self.chk_util.setChecked(self._util_on)
+            self.chk_util.setCursor(Qt.PointingHandCursor)
+            self.chk_util.setToolTip("<qt>Включено — в договор добавляется пункт:<br><br>"
+                                     + "<br><br>".join(x for x in SW.WordDoc.util_lines(self._util_spot) if x) + "</qt>")
+            self.chk_util.toggled.connect(self._util_toggle)
+            v.addWidget(self.chk_util)
+            v.addSpacing(8)
         for row in self.rows:
             if row.get("seller_head"):
                 cap = QLabel("ПРОДАВЕЦ")
@@ -12511,6 +12525,60 @@ class WordFillPage(QDialog):
             self.view.blockSignals(False)
             sb.setValue(keep_scroll)
 
+    def _util_toggle(self, on):
+        """Пункт об утильсборе: показать его в документе на экране или убрать. В файл он встаёт при сохранении."""
+        self._util_on = bool(on)
+        doc, spot = self.view.document(), self._util_spot
+        blk = b = doc.begin()
+        while b.isValid() and b.blockFormat().property(WORD_PAR) != spot["after"]:
+            b = b.next()
+        blk = b
+        like = doc.begin()
+        while like.isValid() and like.blockFormat().property(WORD_PAR) != spot["like"]:
+            like = like.next()
+        if not blk.isValid() or not like.isValid():
+            return
+        end = blk.position() + blk.length() - 1
+        held = [(c, c.selectionStart(), c.selectionEnd()) for r in self.rows for c in r.get("cursors", ())
+                if c.selectionEnd() <= end]                # поля выше вставки остаются на своих местах
+        self.view.blockSignals(True)
+        cur = QTextCursor(blk)
+        cur.beginEditBlock()
+        try:
+            last = blk
+            while last.next().isValid() and last.next().blockFormat().property(WORD_EXTRA) is not None:
+                last = last.next()
+            if last != blk:
+                cur.setPosition(end)
+                cur.setPosition(last.position() + last.length() - 1, QTextCursor.KeepAnchor)
+                cur.removeSelectedText()
+            if on:
+                bf = like.blockFormat()
+                bf.clearProperty(WORD_PAR)
+                bf.setProperty(WORD_EXTRA, True)
+                at = QTextCursor(like)
+                at.movePosition(QTextCursor.NextCharacter)
+                cf = at.charFormat()
+                cf.clearBackground()
+                cur.setPosition(end)
+                for line in SW.WordDoc.util_lines(spot):
+                    cur.insertBlock(bf, cf)
+                    cur.insertText(line, cf)
+        finally:
+            cur.endEditBlock()
+            for c, a, z in held:
+                if (c.selectionStart(), c.selectionEnd()) != (a, z):
+                    c.setPosition(a)
+                    c.setPosition(z, QTextCursor.KeepAnchor)
+            self.view.blockSignals(False)
+        if on:
+            see = QTextCursor(doc)
+            size = sum(len(x) + 1 for x in SW.WordDoc.util_lines(spot))
+            for pos in (end + size, end + 1):            # сначала конец пункта, потом начало — виден целиком
+                see.setPosition(pos)
+                self.view.setTextCursor(see)
+                self.view.ensureCursorVisible()
+
     def _tradein_keep(self, *_):
         if not hasattr(self, "ed_trade"):
             return
@@ -12962,7 +13030,7 @@ class WordFillPage(QDialog):
                         c.insertText("", r["fmts"][k])
                 self.view.blockSignals(False)
         edits = self.view.changed_paragraphs()
-        if not edits:
+        if not edits and not self._util_on:
             QMessageBox.information(self, "Редактор Word", "В документе пока ничего не изменено.")
             return
         if not self.check_before_save():
@@ -13024,7 +13092,7 @@ class WordFillPage(QDialog):
             tot_ = getattr(self, "_extras_tot", None)
             services = self._services()
             tradein = self.tradein_rows()
-            n = fresh.save(out, edits=edits, services=services, tradein=tradein,
+            n = fresh.save(out, edits=edits, services=services, tradein=tradein, util=self._util_on,
                            total_par=tot_["field"].par if (services or tradein) else None,
                            align=bool(settings_load().get("word_align_sign", True)))
             cols_, rows_ = getattr(self, "_photo_cols", []), getattr(self, "_photo_rows", [])
