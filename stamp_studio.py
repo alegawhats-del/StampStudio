@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
     QGraphicsOpacityEffect,
     QApplication, QMainWindow, QFileDialog, QGraphicsScene, QGraphicsView,
     QGraphicsPixmapItem, QLabel, QComboBox, QDoubleSpinBox, QSlider, QPushButton,
-    QVBoxLayout, QHBoxLayout, QWidget, QDockWidget, QMessageBox, QCheckBox,
+    QVBoxLayout, QHBoxLayout, QWidget, QDockWidget, QMessageBox, QButtonGroup, QCheckBox,
     QSpinBox, QListWidget, QListWidgetItem, QGroupBox, QFormLayout,
     QProgressDialog, QDialog, QRadioButton, QDialogButtonBox, QInputDialog,
     QScrollArea, QSizePolicy, QFrame, QToolButton, QStatusBar, QLineEdit,
@@ -614,7 +614,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.29.0"
+APP_VERSION = "6.30.0"
 EDITION = "main"                 # main — основная, canon — для сканеров Canon, private — из main (tools/make_private.py)
 EDITION_NAMES = {"canon": "Canon", "private": "Private"}  # private — своя версия для одного менеджера (на основе main)
 APP_TITLE = "Stamp Studio" + (" " + EDITION_NAMES[EDITION] if EDITION in EDITION_NAMES else "")
@@ -1085,6 +1085,20 @@ TPL_BASE_RULES = (
 )
 
 
+INV_BANK = (("Банк получателя", "название банка"), ("БИК", "9 цифр"), ("Кор. Сч.", "20 цифр, начинается на 301"),
+            ("ИНН", "ИНН банка — 10 цифр"), ("КПП", "9 цифр"), ("Расч. Сч.", "счёт получателя — 20 цифр"),
+            ("Получатель (ФИО)", "фамилия, имя, отчество полностью"), ("ИНН получателя", "12 цифр"))
+# тип счёта: (кнопка, строка услуги в счёте, как в имени файла у Private)
+INV_TYPES = (("Таможня", "Таможенная пошлина на ввоз автомобиля", "на оплату Таможенной пошлины на ввоз автомобиля"),
+             ("Авто", "Оплата транспортного средства", "на оплату транспортного средства"),
+             ("Утильсбор", "Оплата утилизационного сбора", "на оплату утилизационного сбора"))
+
+
+def word_is_invoice(text) -> bool:
+    """Счёт на оплату: в нём реквизиты получателя у каждого счёта свои — программа их не запоминает."""
+    return bool(re.search(r"Сч[её]т\s*№", text) and "Банк получателя" in text and "Поставщик" in text)
+
+
 def tpl_base_doc():
     """Основа договора (подбор, приобретение и пригон) из комплекта — образец для копий пользователя."""
     try:
@@ -1107,6 +1121,8 @@ def tpl_fix_file(path, backup=True) -> int:
         k += SW.add_delivery_row(wd.doc)          # таблица доставки: строка «Адрес доставки» второй строкой
         base = any(TPL_BASE_MARK in wd.text(i) for i in range(len(wd.pars)))
         rules = TPL_FIX_RULES + (TPL_BASE_RULES if base else ())
+        if re.match(r"\s*ДОВЕРЕННОСТЬ\b", next((wd.text(i) for i in range(len(wd.pars)) if wd.text(i).strip()), "")):
+            rules = ()                           # доверенность — слово в слово как выдаёт компания, адреса не трогаем
         for i in range(len(wd.pars)):
             old = wd.text(i)
             new = old
@@ -9296,15 +9312,18 @@ def pages_label(pages):
     return ",".join(out)
 
 
-def passport_mask(text):
+def passport_mask(text, no=False):
     """Паспорт РФ по ходу набора: «3209828287» → «32 09 828287». Пробелы встают сами.
     Если есть буквы (паспорт другой страны) или цифр больше десяти — текст не трогается."""
     text = str(text or "")
-    if re.search(r"[^\d\s]", text):
+    core = text.replace("№", " ") if no else text
+    if re.search(r"[^\d\s]", core):
         return text
-    d = re.sub(r"\D", "", text)
+    d = re.sub(r"\D", "", core)
     if len(d) > 10:
         return text
+    if no:                                               # «57 21 № 123456»
+        return " ".join(p for p in (d[:2], d[2:4]) if p) + (" № " + d[4:] if d[4:] else "")
     return " ".join(p for p in (d[:2], d[2:4], d[4:]) if p)
 
 
@@ -10598,6 +10617,7 @@ class WordFillPage(QDialog):
                 "inst": list(getattr(self, "_inst_data", ("", "", False))),
                 "tradein": getattr(self, "_tradein_data", None) or {},
                 "photos": dict(getattr(self, "_photos", {})), "util": self._util_on,
+                "inv": (self._inv_find() or (None,))[0] if self._invoice else None,
                 "pars": {str(k): v for k, v in self.view.changed_paragraphs().items()}}
         try:
             self._draft_id = draft_save(getattr(self, "_draft_id", ""), data)
@@ -10740,6 +10760,9 @@ class WordFillPage(QDialog):
                     self._typed(row, f["text"], spread=False)
                 row["auto"] = bool(f.get("auto"))
         self._extras_preview()
+        if isinstance(d.get("inv"), int) and 0 <= d["inv"] < len(INV_TYPES):
+            self._inv_set(d["inv"])                      # тип счёта — до правок текста: строка услуги уже будет нужной
+        self._inv_sync()
         self._draft_pars(d.get("pars") or {})
         self._later()
         self._draft_sig = self._draft_state()
@@ -10866,6 +10889,11 @@ class WordFillPage(QDialog):
                                "Сохранить документ новым файлом Word. Исходный файл остаётся нетронутым.")
         for w in (self.sc, self.ed_all_date, self.b_today, self.b_wipe):
             w.setEnabled(not on)
+        self.b_wipe.setToolTip("Стереть банковские реквизиты получателя, чтобы вписать другие.\n"
+                               "Клиент, номер, дата и сумма остаются." if any(r.get("req") for r in self.rows) else
+                               "Стереть всё введённое в этот документ: он откроется заново, пустым,\n"
+                               "без данных из карточки клиента. Постоянные реквизиты шаблона остаются.\n"
+                               "Файлы на диске и сама карточка не меняются.")
         if on:
             self.lbl_cnt.setText("поля шаблона — здесь только для справки")
             self.sc.setToolTip("Идёт правка шаблона: поля не заполняются. Меняйте текст прямо в документе слева.")
@@ -10941,6 +10969,8 @@ class WordFillPage(QDialog):
         """Постоянные (выделенные не жёлтым) места шаблона: [(подпись, образец)] — без повторов, по порядку."""
         wd = SW.WordDoc(path)
         seen, out = set(), []
+        if word_is_invoice("\n".join(wd.text(i) for i in range(len(wd.pars)))):
+            return out                                   # в счёте постоянных реквизитов нет: получатель каждый раз свой
         for h in wd.highlights:
             if h.get("fixed") and h["text"] not in seen:
                 seen.add(h["text"])
@@ -11059,6 +11089,15 @@ class WordFillPage(QDialog):
     def clear_fields(self):
         """Стереть введённое: документ открывается заново, без данных из карточки клиента."""
         if self.wd is None or not self.path or self._tpl_mode:
+            return
+        req = [r for r in self.rows if r.get("req") and r["edit"] is not None]
+        if req:                                          # счёт: стираются реквизиты получателя, клиент и суммы остаются
+            for r in req:
+                if r["edit"].text():
+                    r["edit"].clear()
+                    self._typed(r, "")
+            req[0]["edit"].setFocus()
+            self._say("Реквизиты получателя очищены — клиент, номер и сумма остались")
             return
         if QMessageBox.question(self, "Очистить поля",
                                 "Стереть всё введённое в этот документ?\n\n"
@@ -11372,6 +11411,9 @@ class WordFillPage(QDialog):
         self._inst_data = ("", "", False)
         self._tradein_data = {"on": False, "values": {}}
         self._util_on = False                        # пункт об утильсборе — по умолчанию выключен
+        texts_ = [self.wd.text(i) for i in range(len(self.wd.pars))]
+        self._no_card = bool(re.match(r"\s*ДОВЕРЕННОСТЬ\b", next((t for t in texts_ if t.strip()), "")))   # в ней — представитель, не клиент
+        self._invoice = word_is_invoice("\n".join(texts_))
         self._util_spot = self.wd.util_spot() if not self._tpl_mode else None
         self._photos, self._photo_sel, self._photo_cells = {}, None, {}
         pt = SW.photo_tables(self.wd.doc) if SW.PRIVATE else []      # фото в документ — только в Private
@@ -11515,7 +11557,7 @@ class WordFillPage(QDialog):
         rows, taken = self._free_buyer_line(rows, taken)
         rows += self._highlight_rows(taken)
         if self.wd.highlights:                           # в шаблоне поля помечены жёлтым — догадки о подписях не нужны
-            rows = [r for r in rows if r["kind"] not in ("tail", "cell") and not (SW.PRIVATE and r["kind"] == "blank" and not r["key"])]
+            rows = [r for r in rows if r["kind"] not in ("tail", "cell") and not ((SW.PRIVATE or self._no_card) and r["kind"] == "blank" and not r["key"])]
         rows.sort(key=lambda r: (not r.get("seller"), bool(r["current"]) and not r.get("seller"), r["cursors"][0].selectionStart()))
         # номер этого документа: первое по тексту поле-номер (заголовок «ДОГОВОР № …», «Счёт № …»)
         nums = [r for r in rows if r["key"] == "doc_no" or (r["kind"] == "dummy" and r["dummy"] == "Номер договора"
@@ -11525,6 +11567,9 @@ class WordFillPage(QDialog):
             r["docnum"] = r is own
             if r["key"] == "doc_no" and r is not own and r["kind"] == "dummy":
                 r["twin"] = True                         # тот же номер в другом написании («000-2026»)
+        if self._no_card:
+            self._dov_rows(rows)
+        self._year_link(rows)
         self.rows = rows
         self.client_dir = self.win.current_dir() if tpl_is(path) else os.path.dirname(path)   # шаблон — в папку клиента
         self._build_panel()
@@ -11593,7 +11638,7 @@ class WordFillPage(QDialog):
             low = before.lower()
             key = SW.guess_key(before) or next((k for k in (SW.guess_label(h["label"]) for h in hs) if k), "")
             kind = ""
-            if re.search(r"сч[её]т\w*\s*№\s*$", low):
+            if re.search(r"(?:сч[её]т|доверенност)\w*\s*№\s*$", low):
                 key = "doc_no"
             elif re.search(r"автомобил\w*\s*\(\s*$", low) or re.search(r"марка\W*модель", (labels[0] if labels else "").lower()):
                 key = "car"
@@ -11654,7 +11699,7 @@ class WordFillPage(QDialog):
                 row["de"], row["before"] = de_kind, low
                 if not kind:
                     row["hint"] = "можно по-русски — переведётся на немецкий"
-            if fixed:                                    # постоянный реквизит: вписали один раз — дальше подставляется сам
+            if fixed and not self._invoice:              # постоянный реквизит: вписали один раз — дальше подставляется сам
                 row["fixed"] = True
                 row["key"] = ""
                 row["hint"] = "вписывается один раз — программа запомнит"
@@ -11662,6 +11707,20 @@ class WordFillPage(QDialog):
                 row["current"] = memo.get(text, "")
             rows.append(row)
         self._sellers_bind(rows, german)
+        if self._invoice:                                # реквизиты получателя: у каждого счёта свои, подписи — по порядку
+            head = min((r["cursors"][0].selectionStart() for r in rows if r["key"] == "doc_no"), default=None)
+            bank = sorted((r for r in rows if not r["key"] and head is not None and r["cursors"][0].selectionStart() < head),
+                          key=lambda r: r["cursors"][0].selectionStart())
+            if len(bank) == len(INV_BANK):
+                for r, (title, hint) in zip(bank, INV_BANK):
+                    r["label"], r["hint"], r["req"] = title, hint, True
+            for r in rows:                               # остальные поля счёта — понятными словами
+                if r["key"] == "doc_no":
+                    r["label"] = "Номер счёта"
+                elif not r["key"] and r["hl"] in ("date", "date_words"):
+                    r["label"] = "Дата счёта"
+                elif not r["key"] and r["hl"] == "num":
+                    r["label"] = "Сумма счёта, руб. (цифрами)"
         for r in rows:                                   # «сумма прописью» считается из суммы цифрами
             if r["hl"] != "num":
                 continue
@@ -11672,6 +11731,89 @@ class WordFillPage(QDialog):
                     w_["hl"], w_["words_of"] = "words", r
                     w_["label"] = "Сумма прописью (считается сама)"
         return rows
+
+    # ---- доверенность: представитель вписывается руками, в карточку клиента не идёт
+    @staticmethod
+    def _dov_rows(rows):
+        at = lambda r: r["cursors"][0].selectionStart()
+        by = next((r for r in rows if r["kind"] == "hl" and r["key"] == "passport_issued"), None)
+        if by is not None:
+            by["key"], by["label"] = "passport_by", "Паспорт: кем выдан"
+            day = min((r for r in rows if r["kind"] == "dummy" and r.get("dummy") == "Дата" and not r["key"] and at(r) > at(by)),
+                      key=at, default=None)
+            if day is not None:
+                day["key"], day["label"] = "passport_date", "Паспорт: дата выдачи"
+        for r in rows:
+            if r.get("docnum"):
+                r["label"] = "Номер доверенности"
+            elif r["key"] == "fio":
+                r["label"] = "ФИО представителя — на кого доверенность"
+            elif r["key"] == "fio_short":
+                r["label"] = "Фамилия И. О. — подставится из ФИО"
+            elif r["key"] == "passport":
+                r["label"] = "Паспорт: серия и номер"
+
+    @staticmethod
+    def _year_link(rows):
+        """«Выдана сроком на один год и действует до …» — эта дата считается сама: дата документа + 1 год."""
+        dates = sorted((r for r in rows if r["kind"] == "date"), key=lambda r: r["cursors"][0].selectionStart())
+        for r in dates:
+            if re.search(r"действу\w+\s+до\s", r["cursors"][0].block().text().lower()) and dates[0] is not r:
+                r["year_of"] = dates[0]
+                r["label"] = "Действует до — считается сама: дата выдачи + 1 год"
+                dates[0]["label"] = "Дата выдачи"
+                break
+
+    def _year_ahead(self):
+        for r in self.rows:
+            src = r.get("year_of")
+            if src is None or r["edit"] is None or src["edit"] is None:
+                continue
+            d = SW.parse_date(src["edit"].text())
+            if d is None or not (r["auto"] or not r["edit"].text().strip()):
+                continue
+            day = d[0] if not (d[0] == 29 and d[1] == 2) else 28
+            text = f"{day:02d}.{d[1]:02d}.{d[2] + 1}"
+            if r["edit"].text().strip() != text:
+                r["edit"].setText(text)
+                self._write(r, text)
+            r["auto"] = True
+
+    # ---- тип счёта: таможня, оплата автомобиля, утильсбор — меняется строка услуги
+    def _inv_find(self):
+        """(номер типа, начало, конец строки услуги в документе на экране) или None."""
+        b = self.view.document().begin()
+        while b.isValid():
+            for k, (_btn, phrase, _name) in enumerate(INV_TYPES):
+                i = b.text().find(phrase)
+                if i >= 0:
+                    return k, b.position() + i, b.position() + i + len(phrase)
+            b = b.next()
+        return None
+
+    def _inv_set(self, k):
+        cur_ = self._inv_find()
+        if cur_ is None or cur_[0] == k:
+            return
+        self.view.blockSignals(True)
+        try:
+            c = QTextCursor(self.view.document())
+            c.setPosition(cur_[1] + 1)
+            fmt = c.charFormat()
+            c.setPosition(cur_[1])
+            c.setPosition(cur_[2], QTextCursor.KeepAnchor)
+            c.insertText(INV_TYPES[k][1], fmt)
+        finally:
+            self.view.blockSignals(False)
+        self._paint_marks()
+
+    def _inv_sync(self):
+        cur_ = self._inv_find()
+        for k, b in enumerate(getattr(self, "inv_btns", [])):
+            try:
+                b.setChecked(cur_ is not None and cur_[0] == k)
+            except RuntimeError:
+                pass
 
     # ---- продавец в ДКП: список из настроек, первый подставляется сам
     def _sellers_bind(self, rows, german):
@@ -11791,7 +11933,7 @@ class WordFillPage(QDialog):
 
     def _apply_card(self, only_empty=True):
         """Подставить данные клиента из карточки в папке и следующий номер документа."""
-        self.card = SW.card_load(self.client_dir) if self.client_dir else {}
+        self.card = SW.card_load(self.client_dir) if self.client_dir and not self._no_card else {}
         data = dict(SW.derive(self.card))
         if data.get("passport_issued"):                    # в карточке одной строкой — раскладываем по двум полям
             d_, by_ = split_issued(data["passport_issued"])
@@ -11905,6 +12047,7 @@ class WordFillPage(QDialog):
 
     def _recalc(self):
         """«Итого» и «Общая стоимость» — сумма остальных сумм той же таблицы; составные значения."""
+        self._year_ahead()
         if EDITION == "private":
             self._car_from_total()
         for tot in self.rows:
@@ -12009,6 +12152,29 @@ class WordFillPage(QDialog):
             self.chk_util.toggled.connect(self._util_toggle)
             v.addWidget(self.chk_util)
             v.addSpacing(8)
+        for stale in ("ed_inst_first", "ed_inst_month", "b_inst", "ed_trade"):
+            self.__dict__.pop(stale, None)               # поля прошлого документа удалены вместе с его панелью
+        self.inv_btns = []
+        if self._invoice and self._inv_find() is not None:
+            cap = QLabel("ТИП СЧЁТА")
+            cap.setObjectName("paneltitle")
+            v.addWidget(cap)
+            line = QHBoxLayout()
+            line.setSpacing(0)
+            grp = QButtonGroup(holder)
+            for k, (title, phrase, _n) in enumerate(INV_TYPES):
+                b = QPushButton(title)
+                b.setObjectName("seg")
+                b.setCheckable(True)
+                b.setCursor(Qt.PointingHandCursor)
+                b.setToolTip(f"В счёте будет строка: «{phrase} (марка и модель)»")
+                b.clicked.connect(lambda _=False, k=k: self._inv_set(k))
+                grp.addButton(b)
+                line.addWidget(b, 1)
+                self.inv_btns.append(b)
+            v.addLayout(line)
+            v.addSpacing(8)
+            self._inv_sync()
         for row in self.rows:
             if row.get("seller_head"):
                 cap = QLabel("ПРОДАВЕЦ")
@@ -12170,7 +12336,8 @@ class WordFillPage(QDialog):
                 ed.textEdited.connect(lambda t, r=row, e=ed: self._typed(r, self._mask_typed(e, t, phone_mask(t), True)))
             elif row["key"] == "passport":
                 ed.setPlaceholderText("цифры подряд — пробелы встанут сами")
-                ed.textEdited.connect(lambda t, r=row, e=ed: self._typed(r, self._passport_typed(e, t)))
+                ed.textEdited.connect(lambda t, r=row, e=ed: self._typed(
+                    r, self._passport_typed(e, t, "№" in str(r.get("sample") or ""))))
             elif unit:
                 ed.setPlaceholderText("только число — «%s» допишется само" % unit[0])
                 ed.textEdited.connect(lambda t, r=row, e=ed, u=unit: self._typed(
@@ -12669,9 +12836,9 @@ class WordFillPage(QDialog):
         return new
 
     @staticmethod
-    def _passport_typed(edit, text):
+    def _passport_typed(edit, text, no=False):
         """Пробелы в паспорте ставятся сами; курсор остаётся у той же цифры."""
-        new = passport_mask(text)
+        new = passport_mask(text, no)
         if new != text:
             digits = len(re.sub(r"\D", "", text[:edit.cursorPosition()]))
             edit.setText(new)
@@ -13048,10 +13215,13 @@ class WordFillPage(QDialog):
         num_ = own_["edit"].text().strip() if own_ is not None else ""
         if base.lower().startswith("договор") and num_:      # «Договор №БМ-629 Орешкина Т. В.»
             name = " ".join(x for x in (f"Договор №{num_}", who_short) if x)
-        elif EDITION == "private" and re.match(r"сч[её]т\b", base, re.I) and num_:
+        elif re.match(r"сч[её]т\b", base, re.I) and num_ and (EDITION == "private" or self._invoice):
             car_ = next((r["edit"].text().strip() for r in self.rows
                          if r["key"] == "car" and r["edit"] is not None and r["edit"].text().strip()), "") or vals.get("car", "")
-            name = f"Счет № {num_} на оплату Таможенной пошлины на ввоз автомобиля {car_}".strip()
+            kind_ = INV_TYPES[(self._inv_find() or (0,))[0]]
+            name = (f"Счет № {num_} {kind_[2]} {car_}" if EDITION == "private" else f"Счёт №{num_} {kind_[1]} {car_}").strip()
+        elif self._no_card and who_short:
+            name = f"Доверенность {who_short}"
         elif name == base:
             who = vals.get("fio_short") or vals.get("fio") or ""
             name = f"{base} — {who}" if who else f"{base} (заполнен)"
@@ -13128,10 +13298,11 @@ class WordFillPage(QDialog):
                 self._set_counter(last=num)
         # карточка клиента — в папку, куда сохранён документ
         out_dir = os.path.dirname(out)
-        card = SW.card_load(out_dir)
-        card.update({k: v for k, v in vals.items() if k in SW.CARD_KEYS
-                     and not (k == "delivery_address" and str(v).strip(" ,") == "Россия")})   # одна страна — не адрес
-        if num:
+        card = SW.card_load(out_dir) if not self._no_card else {}
+        if not self._no_card:
+            card.update({k: v for k, v in vals.items() if k in SW.CARD_KEYS
+                         and not (k == "delivery_address" and str(v).strip(" ,") == "Россия")})   # одна страна — не адрес
+        if num and not self._no_card:
             card[self._num_key()] = num
             if SW.PRIVATE and base.lower().startswith("договор") and own is not None and own["key"] == "doc_no":
                 card["contract_no"] = num                # номер договора — в карточку: на него ссылаются счёт и другие
@@ -13149,7 +13320,8 @@ class WordFillPage(QDialog):
         if self.chk_pdf.isChecked():
             pdf_note = self._pdf_beside(out)
         self.win.show_toast(f"✔  Сохранено: {os.path.basename(out)} — изменено абзацев: {n}. "
-                            + ("Карточка клиента обновлена" if saved else "Карточку клиента записать не удалось")
+                            + ("" if self._no_card else "Карточка клиента обновлена" if saved
+                               else "Карточку клиента записать не удалось")
                             + pdf_note + getattr(self, "_empty_note", ""), 5200)
 
     def _save_opt(self, key, value):
