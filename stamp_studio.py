@@ -56,6 +56,7 @@ from PySide6.QtWidgets import QGraphicsItem
 import stamp_ai as AI
 import stamp_word as SW
 import stamp_sellers as SELL
+import stamp_docx_sign as DSIGN
 import stamp_cloud as CLOUD
 import stamp_act as ACT
 import stamp_act_pl as ACTPL
@@ -613,7 +614,7 @@ QProgressBar::chunk { background: #d69a33; border-radius: 3px; }
 SETTINGS_JSON = os.path.join(LIB_DIR, "settings.json")
 
 # ---------------------------------------------------------------- версия и обновления
-APP_VERSION = "6.28.1"
+APP_VERSION = "6.29.0"
 EDITION = "main"                 # main — основная, canon — для сканеров Canon, private — из main (tools/make_private.py)
 EDITION_NAMES = {"canon": "Canon", "private": "Private"}  # private — своя версия для одного менеджера (на основе main)
 APP_TITLE = "Stamp Studio" + (" " + EDITION_NAMES[EDITION] if EDITION in EDITION_NAMES else "")
@@ -22840,7 +22841,8 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Word", f"Не удалось открыть документ:\n{e}")
             return
         self._set_document(doc, path + " (из Word)")
-        msg = ("Word открыт как копия: можно проверять ИИ, ставить печать и сохранять в PDF. "
+        self._word_print = self._pages_print(doc)
+        msg = ("Word открыт как копия: можно проверять ИИ, ставить печать и подпись, сохранять в Word или PDF. "
                "Править и заполнять — кнопка «Редактор» под списком файлов")
         if box.get("stuck"):
             msg += ". Word не ответил — вид упрощённый, текст полный"
@@ -24726,6 +24728,121 @@ class MainWindow(QMainWindow):
 
     # ---------------- экспорт ----------------
 
+    @staticmethod
+    def _stamp_png(it):
+        """Подпись или печать так, как она лежит на странице: (PNG с прозрачностью и поворотом, место в пунктах)."""
+        px_w = max(1, int(it.mm_w / 25.4 * EXPORT_STAMP_DPI))
+        px_h = max(1, int(it.mm_h / 25.4 * EXPORT_STAMP_DPI))
+        im = it.pil_image.resize((px_w, px_h), Image.LANCZOS)
+        if it.opacity_value < 1.0:
+            alpha = im.getchannel("A").point(lambda a: int(a * it.opacity_value))
+            im.putalpha(alpha)
+        rot = it.rotation()
+        if abs(rot) > 0.01:
+            im = im.rotate(-rot, expand=True, resample=Image.BICUBIC)
+        c = it.center_scene_pos()
+        cx_pt = c.x() / PREVIEW_DPI * 72
+        cy_pt = c.y() / PREVIEW_DPI * 72
+        w_pt = im.width / EXPORT_STAMP_DPI * 72
+        h_pt = im.height / EXPORT_STAMP_DPI * 72
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+        return buf.getvalue(), fitz.Rect(cx_pt - w_pt / 2, cy_pt - h_pt / 2, cx_pt + w_pt / 2, cy_pt + h_pt / 2)
+
+    # ---- подпись в сам документ Word
+    @staticmethod
+    def _pages_print(doc):
+        """Отпечаток страниц: повернули, удалили, дописали что-то на копии — он другой."""
+        out = []
+        for p in doc:
+            try:
+                out.append((p.rotation, tuple(round(x) for x in p.rect), hash(p.read_contents()), len(p.get_images())))
+            except Exception:
+                out.append(None)
+        return out
+
+    def word_sign_path(self):
+        """(путь к .docx, "") — подпись можно сохранить в сам Word; ("", причина) — нельзя."""
+        p = str(self.doc_path or "")
+        if not self.stamps or not p.endswith(" (из Word)"):
+            return "", ""
+        p = p[:-len(" (из Word)")]
+        if not p.lower().endswith(".docx") or not os.path.isfile(p):
+            return "", "Подпись в сам Word сохраняется только для файлов .docx — этот можно сохранить в PDF"
+        if tpl_is(p):
+            return "", "Это шаблон: подпись в него не сохраняется, иначе она попадёт во все документы"
+        if getattr(self, "_word_how", "") != "word":
+            return "", "Чтобы сохранить подпись в сам Word, нужен Microsoft Word — пока можно только в PDF"
+        if getattr(self, "_word_print", None) != self._pages_print(self.doc):
+            return "", "На страницах есть правки, которых нет в файле Word, — такой документ сохраняется в PDF"
+        return p, ""
+
+    def save_word_signed(self, path):
+        """Положить подписи и печати с экрана в сам .docx, в те же места. True — файл записан."""
+        try:
+            self.act_remember_layout()
+        except Exception:
+            pass
+        items = []
+        for st in self.stamps:
+            png, r = self._stamp_png(st)
+            items.append({"png": png, "page": st.page_index, "x": r.x0, "y": r.y0, "w": r.width, "h": r.height})
+        import tempfile
+        before = DSIGN.images(self.doc)
+        cur = max(0, self.page_list.currentRow())
+        fd, tmp = tempfile.mkstemp(prefix="stampstudio_sign_", suffix=".docx")
+        os.close(fd)
+        try:
+            ok = False
+            for _try in range(3):                          # записали — посмотрели через Word — поправили, если сдвинулось
+                data = DSIGN.place(path, items, self.doc)
+                with open(tmp, "wb") as f:
+                    f.write(data)
+                box = self.word_pdf_wait(tmp, "Ставлю подпись в документ Word…", "Word")
+                if "res" not in box or box["res"][1] != "word":
+                    raise ValueError("Word не ответил — подпись не сохранена, файл остался прежним")
+                pdf = fitz.open("pdf", box["res"][0])
+                if pdf.page_count == self.doc.page_count and DSIGN.check(items, before, pdf):
+                    ok = True
+                    break
+            if not ok:
+                raise ValueError("подпись не встала на своё место — файл остался прежним, сохраните в PDF")
+            write_file_safely(path, data)
+        except PermissionError:
+            QMessageBox.warning(self, "Подпись в Word", "Файл сейчас открыт в Word. Закройте его там и сохраните ещё раз.")
+            return False
+        except Exception as e:
+            QMessageBox.critical(self, "Подпись в Word", f"Не получилось:\n{e}")
+            return False
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        self._set_document(pdf, path + " (из Word)")
+        self._word_how, self._word_print = "word", self._pages_print(pdf)
+        if 0 < cur < pdf.page_count:
+            self.page_list.setCurrentRow(cur)
+            self.show_page(cur)
+        self.refresh_files()
+        self.show_toast(f"✔  Подпись сохранена в {os.path.basename(path)}", 3600)
+        return True
+
+    def _ask_word_or_pdf(self, path):
+        """Куда сохранить подпись: "word", "pdf" или ""."""
+        box = QMessageBox(self)
+        box.setWindowTitle("Сохранить подпись")
+        box.setIcon(QMessageBox.Question)
+        box.setText("Куда сохранить документ с подписью?")
+        box.setInformativeText(f"«В Word» — подпись ляжет в сам файл «{os.path.basename(path)}», на то же место.\n"
+                               "«В PDF» — как раньше, отдельным файлом; Word не изменится.")
+        b_w = box.addButton("В Word", QMessageBox.AcceptRole)
+        b_p = box.addButton("В PDF…", QMessageBox.ActionRole)
+        box.addButton("Отмена", QMessageBox.RejectRole)
+        box.setDefaultButton(b_w)
+        box.exec()
+        return "word" if box.clickedButton() is b_w else "pdf" if box.clickedButton() is b_p else ""
+
     def _stamped_pdf_bytes(self, clean_meta=False, flatten=False, flat_dpi=200,
                            compress=None):
         try:
@@ -24736,25 +24853,8 @@ class MainWindow(QMainWindow):
         out.insert_pdf(self.doc)
         for it in self.stamps:
             page = out[it.page_index]
-            px_w = max(1, int(it.mm_w / 25.4 * EXPORT_STAMP_DPI))
-            px_h = max(1, int(it.mm_h / 25.4 * EXPORT_STAMP_DPI))
-            im = it.pil_image.resize((px_w, px_h), Image.LANCZOS)
-            if it.opacity_value < 1.0:
-                alpha = im.getchannel("A").point(lambda a: int(a * it.opacity_value))
-                im.putalpha(alpha)
-            rot = it.rotation()
-            if abs(rot) > 0.01:
-                im = im.rotate(-rot, expand=True, resample=Image.BICUBIC)
-            c = it.center_scene_pos()
-            cx_pt = c.x() / PREVIEW_DPI * 72
-            cy_pt = c.y() / PREVIEW_DPI * 72
-            w_pt = im.width / EXPORT_STAMP_DPI * 72
-            h_pt = im.height / EXPORT_STAMP_DPI * 72
-            rect = fitz.Rect(cx_pt - w_pt / 2, cy_pt - h_pt / 2,
-                             cx_pt + w_pt / 2, cy_pt + h_pt / 2)
-            buf = io.BytesIO()
-            im.save(buf, "PNG")
-            page.insert_image(rect, stream=buf.getvalue(),
+            png, rect = self._stamp_png(it)
+            page.insert_image(rect, stream=png,
                               keep_proportion=False, overlay=True)
         if flatten:
             flat = fitz.open()
@@ -24816,6 +24916,17 @@ class MainWindow(QMainWindow):
                 self, "Нечего сохранять",
                 "Сначала откройте PDF или отсканируйте документ.")
             return
+        if self.view.pen_active():
+            self.pen_finish(commit=True)                  # подпись ручкой дорисована, но «Готово» не нажато
+        word, why = self.word_sign_path()
+        if word:
+            to = self._ask_word_or_pdf(word)
+            if to == "word":
+                self.save_word_signed(word)
+            if to != "pdf":
+                return
+        elif why:
+            self.statusBar().showMessage(why, 9000)
         path = str(self.doc_path or "")
         if not path or not os.path.isfile(path) or not path.lower().endswith(".pdf"):
             self.export_pdf()
